@@ -60,11 +60,17 @@ def before_send(event: sentry_sdk.types.Event, hint: sentry_sdk.types.Hint) -> s
         if i.lower() in str(hint["exc_info"][0]).lower() + str(hint["exc_info"][1]).lower():
             return None
 
-    main_mod = sys.modules.get("main")
-    if main_mod is not None:
-        commit = getattr(main_mod, "COMMIT", None)
-        if commit:
-            event["release"] = commit
+    commit = None
+    tb = hint["exc_info"][2]
+    while tb is not None:
+        c = tb.tb_frame.f_globals.get("COMMIT")
+        if c:
+            commit = c
+        tb = tb.tb_next
+    if commit is None:
+        commit = getattr(sys.modules.get("main"), "COMMIT", None)
+    if commit:
+        event["release"] = commit
 
     return event
 
@@ -92,12 +98,14 @@ bot = commands.AutoShardedBot(
     help_command=None,
     chunk_guilds_at_startup=False,
     allowed_contexts=discord.app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False),
-    intents=discord.Intents(message_content=True, messages=True, guilds=True),
+    intents=discord.Intents(message_content=True, messages=True),
     member_cache_flags=discord.MemberCacheFlags.none(),
     allowed_mentions=discord.AllowedMentions.none(),
     shard_ids=shard_ids,  # type: ignore
     shard_count=shard_count,
 )
+
+listener_conn: None | asyncpg.connection.Connection = None
 
 
 @bot.event
@@ -119,7 +127,7 @@ async def reload(reload_db: bool) -> None:
     except commands.ExtensionNotLoaded:
         pass
     if reload_db:
-        if config.CLUSTERING:
+        if config.CLUSTERING and listener_conn:
             await listener_conn.remove_listener("restarts", reload_call)
             await catpg._get_pool().release(listener_conn)
         await database.close()
@@ -141,13 +149,13 @@ async def reload_call(conn: asyncpg.Connection, pid: int, channel: str, payload:
 
 
 async def shutdown() -> None:
-    if config.CLUSTERING:
+    if config.CLUSTERING and listener_conn:
         await listener_conn.remove_listener("restarts", reload_call)
         await catpg._get_pool().release(listener_conn)
     await database.close()
 
 
-bot.cat_bot_reload_hook = reload  # pyright: ignore
+bot.cat_bot_reload_hook = reload  # type: ignore
 
 
 try:

@@ -31,51 +31,33 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 import aiohttp
 import anyio
+import asyncpg
 import discord
-import discord.gateway
 import discord.http
+import discord.ui.view as _uiv
 import discord_emoji
 import emoji
 import psutil
-import unidecode  # type: ignore
+import unidecode
 from aiohttp import web
 from discord import ButtonStyle
 from discord.ext import commands
 from discord.ui import ActionRow, Button, LayoutView, Modal, Separator, TextDisplay, TextInput, Thumbnail, View
+from nacl.signing import VerifyKey
 from PIL import Image
 
 import config
-import graph
 import msg2img
 from catpg import RawSQL, _get_pool, transaction
-from database import Channel, PortfolioHistory, PriceHistory, Prism, Profile, Reminder, Restore, Server, User
-
-try:
-    import exportbackup  # type: ignore
-except ImportError:
-    exportbackup = None
-
-try:
-    COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
-except subprocess.CalledProcessError:
-    COMMIT = "unknown"
+from database import Channel, Prism, Profile, Reminder, Restore, Server, Snake, User
 
 logger = logging.getLogger()
-
-
-def plural(word: str, count: int) -> str:
-    if count == 1:
-        return word
-    return word + "s"
-
-
-# trigger warning, base64 encoded for your convinience
-NONOWORDS = [base64.b64decode(i).decode("utf-8") for i in ["bmlja2E=", "bmlja2Vy", "bmlnYQ==", "bmlnZ2E=", "bmlnZ2Vy"]]
 
 
 class PackEntry(TypedDict):
@@ -104,14 +86,6 @@ class FishingEntry(TypedDict):
     value: float
 
 
-class StockEntry(TypedDict):
-    name: str
-    ticker: str
-    emoji: str
-    symbol: str
-    multiplier: float
-
-
 class DataWrapper:
     type_dict: dict[str, int]
     filtered_errors: list[str]
@@ -119,21 +93,21 @@ class DataWrapper:
     badge_list: list[str]
     prism_names_start: list[str]
     prism_names_end: list[str]
+    lb_types: dict[str, str]
     vote_button_texts: list[str]
     hints: list[str]
     funny: list[str]
     news_list: list[NewsEntry]
     achs: dict[str, str]
     reactions: dict[str, str]
-    responses: dict[str, str]
     letter_mapping: dict[str, str]
     dark_market_followups: list[str]
     custom_cough_strings: dict[str, str]
     sparkle_messages: list[SparkleEntry]
     roulette_colors: list[str]  # mapping of colors to numbers by indexes
     cat_translations: list[str]
-    wiki_lines: list[str]
     illegal: list[str]
+    bomb_party_prompts: list[str]
     sentences: list[str]
     cat_fortunes: list[str]
     cat_fortune_titles: list[str]
@@ -146,7 +120,13 @@ class DataWrapper:
     win_combinations: list[list[int]]
     nuke_confirmation_lines: list[str]
     fishing_upgrades: dict[str, list[FishingEntry]]
-    stock_data: list[StockEntry]
+    ach_categories: dict[str, str]
+    muted_ach_categories: list[str]
+    aura_display_names: dict[str, str]
+    simple_lbs: dict[str, list[str]]
+    catnip_rarities: list[str]
+    pumpkin_trick: list[list]
+    pumpkin_treat: list[list]
 
     def __init__(self, data):
         self.data = data
@@ -175,16 +155,17 @@ allowedemojis = [i.lower() + "cat" for i in cattypes]
 pack_names = [i["name"] for i in data.pack_data]
 prism_names = [j + i for i in data.prism_names_end for j in data.prism_names_start]
 
-# server-specific currencies giftable/tradeable/give-able alongside cats (name -> Profile field, singular label, emoji)
+# server-specific currencies that can be gifted/traded alongside cats (name -> Profile field, singular label, emoji)
 CURRENCIES = {
     "cookies": {"field": "cookies", "label": "Cookie", "emoji": "🍪"},
     "fish coins": {"field": "fish_coins", "label": "Fish Coin", "emoji": "🪙"},
-    "cat dollars": {"field": "roulette_balance", "label": "Cat Dollar", "emoji": "💰"},
+    "cat dollars": {"field": "casino_balance", "label": "Cat Dollar", "emoji": "💰"},
 }
 
 
 def currency_attr(name: str) -> str:
     return "gives_" + name.replace(" ", "_")
+
 
 config.filtered_errors = data.filtered_errors
 
@@ -201,9 +182,6 @@ with open("config/battlepass.json", "r", encoding="utf-8") as f:
 with open("config/catnip.json", "r", encoding="utf-8") as f:
     catnip_list = json.load(f)
 
-with open("assets/lists/facts.txt") as f:
-    cat_facts_list = f.read().split("\n")
-
 with open("assets/lists/fanhalo.txt") as f:
     fanhalo_list = f.read().split("\n")
 
@@ -218,6 +196,14 @@ ach_titles = {value["title"].lower(): key for (key, value) in ach_list.items()}
 bot = commands.AutoShardedBot(
     command_prefix="this is a placebo bot which will be replaced when this will get loaded",
     intents=discord.Intents.default(),
+)
+
+supporter_group = discord.app_commands.Group(name="supporter", description="supporter-only commands", guild_only=True)
+mod_group = discord.app_commands.Group(
+    name="mod", description="server mod-only commands", guild_only=True, default_permissions=discord.Permissions(manage_guild=True)
+)
+admin_group = discord.app_commands.Group(
+    name="admin", description="dangerous admin-only commands", guild_only=True, default_permissions=discord.Permissions(administrator=True)
 )
 
 
@@ -250,17 +236,24 @@ class Colors:
     demonic = 0xC12929
     rose = 0xFF81C6
     red = 0xFF0000
+    orange = 0xFF6A00
+    black = 0x000001
 
 
 GuildMessageable = discord.TextChannel | discord.Thread | discord.VoiceChannel | discord.StageChannel | discord.PartialMessageable
 
 
-# rain shill message for footers
-rain_shill = "☔ Get tons of cats /rain"
+try:
+    COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+except subprocess.CalledProcessError:
+    COMMIT = "unknown"
+
+# trigger warning, base64 encoded for your convinience
+NONOWORDS = [base64.b64decode(i).decode("utf-8") for i in ["bmlja2E=", "bmlja2Vy", "bmlnYQ==", "bmlnZ2E=", "bmlnZ2Vy"]]
 
 # timeout for views
 # higher one means buttons work for longer but uses more ram to keep track of them
-VIEW_TIMEOUT = 3600 * 24
+VIEW_TIMEOUT = 3600
 
 # store credits usernames to prevent excessive api calls
 gen_credits = {}
@@ -278,7 +271,6 @@ customcatcooldown = TTLStore(300)
 
 # prevent ratelimits/abuse
 casino_lock = TTLStore(60)
-slots_lock = TTLStore(60)
 fish_lock = TTLStore(60)
 
 # ???
@@ -290,8 +282,9 @@ temp_catches_storage = TTLStore(60)
 # to prevent double spawns
 temp_spawns_storage = TTLStore(60)
 
-# stock prices
-stock_prices: dict[str, int] = {stock["ticker"]: 1 for stock in data.stock_data}
+# to prevent bugged edits
+temp_message_storage = TTLStore(5)
+temp_message_queue = defaultdict(asyncio.Queue)
 
 # docs suggest on_ready can be called multiple times
 on_ready_debounce = False
@@ -312,13 +305,21 @@ COMMAND_IDS = {}
 # for dev commands, this is fetched in on_ready
 OWNER_ID = 553093932012011520
 
+# for discord webhook auth
+public_key = None
+
 # for funny stats, you can probably edit background_loop to restart every X of them
 loop_count = 0
+
+# :truefear:
+murdered = False
 
 # loops in dpy can randomly break, i check if is been over X minutes since last loop to restart it
 last_loop_time = 0
 
-server_count = 0
+vote_server = None
+
+server_count = "..."
 
 
 def get_emoji(name: str) -> str:
@@ -334,12 +335,22 @@ def get_emoji(name: str) -> str:
         return "🔳"
 
 
+def pack_field(name: str) -> str:
+    return f"pack_{name.lower()}"
+
+
+def is_exclusive_pack(pack: PackEntry | dict) -> bool:
+    return pack["value"] < 0
+
+
 def get_short_emoji(emoji: str) -> str:
     return re.sub(r":[A-Za-z0-9_]*:", ":i:", get_emoji(emoji), count=1)
 
 
 def get_aura_emoji(emoji: str, auras: list[str], short: bool = False) -> str:
     emoji_pre = emoji.lower() + "cat"
+    if config.EMOJI and emoji_pre in allowedemojis:
+        emoji_pre = data.emoji_theme_prefixes[config.EMOJI] + emoji_pre
     cattype_index = cattypes.index(emoji)
     suffix = auras[cattype_index]
     if suffix and suffix in ["r", "p", "c", "y", "a"]:
@@ -351,8 +362,38 @@ def get_command_mention(name: str) -> str:
     return f"</{name}:{COMMAND_IDS[name]}>" if name in COMMAND_IDS else f"/{name}"
 
 
-def log_stats(key: str, tags: dict[str, str] | None = None, value: float = 1) -> None:
+def generate_ip():
+    banned_ip = "95.102.103.167"  # check for Regon's IPv4 address
+    while True:
+        ip = ".".join(str(random.randint(1, 255)) for _ in range(4))
+        if ip != banned_ip:
+            return ip
+
+
+def plural(word: str, count: int) -> str:
+    if count == 1:
+        return word
+    return word + "s"
+
+
+def log_stats(key: str, tags: dict | None = None, value: float = 1) -> None:
     logger.debug("Cat Bot - %s", json.dumps({"name": str(key), "gauge": {"value": int(value)}, "tags": tags or {}}))
+
+
+def nav_callback(callback: Callable, emoji: str | None = None) -> Callable:
+    async def wrapper(interaction: discord.Interaction) -> None:
+        tags = {"target": getattr(callback, "__name__", str(callback))}
+        if emoji:
+            tags["emoji"] = emoji
+        log_stats("nav", tags)
+        await callback(interaction)
+
+    return wrapper
+
+
+def as_button_callback(callback: Callable) -> Callable:
+    # :godlikeaysm:
+    return callback
 
 
 async def fetch_dm_channel(user: User) -> discord.abc.Messageable:
@@ -368,84 +409,36 @@ async def fetch_dm_channel(user: User) -> discord.abc.Messageable:
         return person.dm_channel
 
 
-def stock_info(ticker: str) -> StockEntry:
-    for stock in data.stock_data:
-        if stock["ticker"] == ticker:
-            return stock
-    raise ValueError(f"Unknown stock ticker: {ticker}")
-
-
-def ceil_div(numerator: int, denominator: int) -> int:
-    return (numerator + denominator - 1) // denominator
-
-
-async def refresh_stock_prices() -> None:
-    symbols = ",".join(stock["symbol"] for stock in data.stock_data)
-    url = "https://api.coingecko.com/api/v3/simple/price"
-    params = {"vs_currencies": "USD", "symbols": symbols}
-    if config.COINGECKO_KEY:
-        params["x_cg_demo_api_key"] = config.COINGECKO_KEY
-    try:
-        async with aiohttp.ClientSession() as session, session.get(url, params=params) as response:
-            response.raise_for_status()
-            prices = await response.json()
-        refreshed_prices = {}
-        for stock in data.stock_data:
-            token = prices.get(stock["symbol"].lower(), {})
-            token_price = token.get("usd")
-            if token_price is not None:
-                refreshed_prices[stock["ticker"]] = max(1, round(float(token_price) * stock["multiplier"]))
-        if not refreshed_prices:
-            raise ValueError("CoinGecko returned no configured token prices")
-        stock_prices.update(refreshed_prices)
-        now = int(time.time())
-        for ticker, price in refreshed_prices.items():
-            await PriceHistory.create(ticker=ticker, price=price, time=now)
-    except Exception:
-        logger.warning("Could not refresh CoinGecko stock prices", exc_info=True)
-
-
-async def get_stock_price(ticker: str) -> int:
-    latest_price = await _get_pool().fetchval("SELECT price FROM pricehistory WHERE ticker = $1 ORDER BY time DESC, id DESC LIMIT 1", ticker)
-    if latest_price is not None:
-        stock_prices[ticker] = latest_price
-    return stock_prices[ticker]
-
-
-async def execute_stock_trade(conn, profile_id: int, ticker: str, quantity: int, buy: bool) -> tuple[int, int]:
-    if quantity <= 0:
-        raise ValueError("Quantity must be positive")
-    price = await get_stock_price(ticker)
-    total = price * quantity
-    stock_column = f'"stock_{ticker.lower()}"'
-    profile = await conn.fetchrow("SELECT * FROM profile WHERE id = $1 FOR UPDATE", profile_id)
-    if profile is None:
-        raise ValueError("Profile no longer exists")
-    if buy:
-        if total > profile["coins"]:
-            raise ValueError("Not enough coins")
-        await conn.execute(f"UPDATE profile SET coins = coins - $1, {stock_column} = {stock_column} + $2 WHERE id = $3", total, quantity, profile_id)
+async def send_or_edit(interaction: discord.Interaction, *args, **kwargs) -> None:
+    if interaction.type == discord.InteractionType.application_command:
+        await interaction.response.send_message(*args, **kwargs)
     else:
-        if quantity > profile[f"stock_{ticker.lower()}"]:
-            raise ValueError("Not enough shares")
-        await conn.execute(f"UPDATE profile SET coins = coins + $1, {stock_column} = {stock_column} - $2 WHERE id = $3", total, quantity, profile_id)
-    await PortfolioHistory.create(
-        connection=conn, user_id=profile_id, ticker=ticker, type="b" if buy else "s", quantity=quantity, price=price, time=int(time.time())
-    )
-    return total, price
+        await interaction.response.edit_message(*args, **kwargs)
 
 
-async def compute_portfolio(profile) -> tuple[float, list[str]]:
-    portfolio_value = 0.0
-    share_strs = []
-    for stock in data.stock_data:
-        stock_price = await get_stock_price(stock["ticker"])
-        amount_owned = profile[f"stock_{stock['ticker'].lower()}"]
-        item_value = stock_price * amount_owned
-        portfolio_value += item_value
-        if amount_owned > 0:
-            share_strs.append(f"{get_emoji(stock['emoji'])} {amount_owned:,}x (🪙 *{item_value:,}*)")
-    return portfolio_value, share_strs
+async def is_rain_active(channel_id: int) -> bool:
+    try:
+        channel = await Channel.get_or_none(channel_id=channel_id)
+        return bool(channel and channel.cat_rains > 0)
+    except Exception:
+        return False
+
+
+async def try_dm(user_id: int, *args, **kwargs) -> discord.Message | None:
+    try:
+        global_user = await User.get_or_create(user_id=user_id)
+        dm_channel = await fetch_dm_channel(global_user)
+        return await dm_channel.send(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def get_guild_id(msg: discord.Interaction | discord.PartialMessage) -> int:
+    if msg.guild and msg.guild.id:
+        return msg.guild.id
+    else:
+        assert isinstance(msg.channel, discord.PartialMessageable) and msg.channel.guild_id
+        return msg.channel.guild_id
 
 
 async def check_channel_setupped(guild: Server, channel: GuildMessageable) -> bool:
@@ -455,20 +448,203 @@ async def check_channel_setupped(guild: Server, channel: GuildMessageable) -> bo
     return db_channel is not None
 
 
-def count_achievements(profile) -> tuple[int, int, int]:
-    """Returns (unlocked non-hidden count, unlocked hidden count, total hidden count)."""
-    unlocked = 0
-    minus_achs = 0
-    minus_achs_count = 0
-    for k in ach_names:
-        if is_ach_hidden := ach_list[k]["category"] == "Hidden":
-            minus_achs_count += 1
-        if profile[k]:
-            if is_ach_hidden:
-                minus_achs += 1
-            else:
-                unlocked += 1
-    return unlocked, minus_achs, minus_achs_count
+def count_achievements(profile) -> tuple[int, int]:
+    total = sum([1 if ach_list[k]["parent"] not in data.muted_ach_categories else 0 for k in ach_names])
+    unlocked = sum([int(profile[k]) if ach_list[k]["parent"] not in data.muted_ach_categories else 0 for k in ach_names])
+    return unlocked, total
+
+
+def get_category_achs(category: str) -> list[str]:
+    # a parent is either a category name or another ach, so walk up the chain to the root
+    achs = []
+    for ach_id in ach_names:
+        parent = ach_list[ach_id]["parent"]
+        while parent in ach_list:
+            parent = ach_list[parent]["parent"]
+        if parent == category:
+            achs.append(ach_id)
+    return achs
+
+
+def impostor_check(interaction: discord.Interaction) -> bool:
+    return bool(interaction.message) and bool(interaction.message.interaction_metadata) and interaction.message.interaction_metadata.user != interaction.user
+
+
+class NavButton(TypedDict):
+    emoji: NotRequired[str]
+    label: NotRequired[str]
+    callback: NotRequired[Callable]
+    url: NotRequired[str]
+    custom_id: NotRequired[str]
+    style: NotRequired[ButtonStyle]
+
+
+async def nav_row(profile: Profile, current: str) -> ActionRow:
+    nav_view_data: list[NavButton] = [
+        {"emoji": "🎒", "callback": inventory.callback, "custom_id": "nav:inventory"},
+        {"emoji": "⬆️", "callback": battlepass.callback, "custom_id": "nav:battlepass"},
+        {"emoji": "ach", "callback": achievements.callback, "custom_id": "nav:achievements"},
+        {"emoji": "🧩", "callback": minigames, "custom_id": "nav:minigames"},
+    ]
+
+    # cta button
+    global_user = await User.get_or_create(user_id=profile.user_id)
+    if global_user.tutorial_state < 10:
+        # tutorial
+        nav_view_data.append({"emoji": "❓", "callback": tutorial.callback, "style": ButtonStyle.green, "custom_id": "nav:tutorial"})
+    elif len(data.news_list) > len(global_user.news_state.strip()) or global_user.news_state.strip()[last_active_article] == "0":
+        # unread news
+        nav_view_data.append({"emoji": "❗", "callback": news.callback, "style": ButtonStyle.green, "custom_id": "nav:news"})
+    elif not global_user.premium:
+        # premium cta
+        emo = random.choice(["👑", "💎", "✨", "☔", "🌠", "💫"])
+        if current == "👑":
+            current = emo
+        nav_view_data.append({"emoji": emo, "callback": premium, "custom_id": "nav:premium"})
+    else:
+        # rain cta
+        nav_view_data.append({"emoji": "☔", "url": "https://catbot.shop/"})
+
+    row = ActionRow()
+    for entry in nav_view_data:
+        style = entry.get("style", ButtonStyle.blurple if current == entry["emoji"] else ButtonStyle.gray)
+        button = Button(
+            label=entry.get("label", None),
+            url=entry.get("url", None),
+            emoji=get_emoji(entry["emoji"]),
+            style=style,
+            custom_id=entry.get("custom_id"),
+        )
+        if entry.get("callback"):
+            button.callback = nav_callback(entry["callback"], entry["emoji"] if entry.get("custom_id") == "nav:premium" else None)
+        row.add_item(button)
+    return row
+
+
+def minigame_row(current: str | None) -> ActionRow:
+    minigame_view_data: list[NavButton] = [
+        {"emoji": "🎰", "callback": casino.callback, "custom_id": "mini:casino"},
+        {"emoji": "🐟", "callback": fish.callback, "custom_id": "mini:fish"},
+        {"emoji": "🍪", "callback": bakery.callback, "custom_id": "mini:bakery"},
+        {"emoji": "🍎", "callback": snake.callback, "custom_id": "mini:snake"},
+        {"emoji": "🎲", "callback": pig.callback, "custom_id": "mini:pig"},
+    ]
+    row = ActionRow()
+    for entry in minigame_view_data:
+        button = Button(
+            label=entry.get("label", None),
+            emoji=entry["emoji"],
+            style=ButtonStyle.blurple if current == entry["emoji"] else ButtonStyle.gray,
+            custom_id=entry["custom_id"],
+        )
+        button.callback = nav_callback(entry["callback"])
+        row.add_item(button)
+    return row
+
+
+async def inventory_row(profile: Profile, current: str) -> ActionRow:
+    inventory_view_data: list[NavButton] = [
+        {"emoji": "nicecat", "callback": inventory.callback, "custom_id": "inv:cats"},
+        {"emoji": "goldpack", "callback": packs.callback, "custom_id": "inv:packs"},
+        {"emoji": "☔", "callback": rain.callback, "custom_id": "inv:rain"},
+    ]
+    prism_count = await Prism.count("guild_id = $1 AND user_id = $2", profile.guild_id, profile.user_id)
+    if profile.collecter or prism_count:
+        inventory_view_data.append({"emoji": "prism", "callback": prism.callback, "custom_id": "inv:prism"})
+
+    if not profile.dark_market_active:
+        inventory_view_data.append({"emoji": "catnip_disabled", "custom_id": "inv:catnip"})
+    else:
+        hours_left = math.ceil((profile.catnip_active - time.time()) / 3600)
+        inventory_view_data.append(
+            {"emoji": "catnip", "callback": catnip.callback, "label": f"{hours_left}h" if hours_left > 0 else "", "custom_id": "inv:catnip"}
+        )
+
+    row = ActionRow()
+    for entry in inventory_view_data:
+        button = Button(
+            label=entry.get("label", None),
+            emoji=get_emoji(entry["emoji"]) if entry.get("emoji") else None,
+            style=ButtonStyle.blurple if current == entry["emoji"] else ButtonStyle.gray,
+            disabled=entry.get("callback", None) is None,
+            custom_id=entry["custom_id"],
+        )
+        if entry.get("callback", None) is not None:
+            button.callback = nav_callback(entry["callback"])
+        row.add_item(button)
+    return row
+
+
+def casino_row(user: Profile, current: str) -> ActionRow:
+    casino_view_data: list[NavButton] = [
+        {"emoji": "↘️"},
+        {"emoji": "🎰", "callback": slots, "custom_id": "casino:slots"},
+        {"emoji": "🎡", "callback": roulette, "custom_id": "casino:roulette"},
+        {"emoji": "🃏", "callback": blackcat, "custom_id": "casino:blackcat"},
+        {"label": f"{user.casino_balance:,}", "emoji": "💰", "callback": casino.callback, "custom_id": "casino:balance"},
+    ]
+    row = ActionRow()
+    for entry in casino_view_data:
+        button = Button(
+            label=entry.get("label", None),
+            emoji=entry["emoji"],
+            style=ButtonStyle.blurple if current == entry["emoji"] else ButtonStyle.gray,
+            disabled=entry.get("callback", None) is None,
+            custom_id=entry.get("custom_id"),
+        )
+        if entry.get("callback", None) is not None:
+            button.callback = nav_callback(entry["callback"])
+        row.add_item(button)
+    return row
+
+
+def register_persistent_rows() -> None:
+    for view in list(bot.persistent_views):
+        if getattr(view, "_catbot_persistent_rows", False):
+            view.stop()
+
+    persistent = LayoutView(timeout=None)
+    persistent._catbot_persistent_rows = True  # type: ignore
+
+    buttons = [
+        ("nav:inventory", inventory.callback),
+        ("nav:battlepass", battlepass.callback),
+        ("nav:achievements", achievements.callback),
+        ("nav:minigames", minigames),
+        ("nav:tutorial", tutorial.callback),
+        ("nav:news", news.callback),
+        ("nav:premium", premium),
+        ("mini:casino", casino.callback),
+        ("mini:fish", fish.callback),
+        ("mini:bakery", bakery.callback),
+        ("mini:snake", snake.callback),
+        ("mini:pig", pig.callback),
+        ("inv:cats", inventory.callback),
+        ("inv:packs", packs.callback),
+        ("inv:rain", rain.callback),
+        ("inv:prism", prism.callback),
+        ("inv:catnip", catnip.callback),
+        ("casino:slots", slots),
+        ("casino:roulette", roulette),
+        ("casino:blackcat", blackcat),
+        ("casino:balance", casino.callback),
+        ("refresh:battlepass", battlepass.callback),
+        ("refresh:achievements", achievements.callback),
+        ("refresh:bakery", bakery.callback),
+        ("refresh:snake", snake.callback),
+        ("refresh:last", last.callback),
+    ]
+
+    row = ActionRow()
+    for i, (custom_id, callback) in enumerate(buttons):
+        if i and i % 5 == 0:
+            persistent.add_item(row)
+            row = ActionRow()
+        button = Button(label="\u200b", custom_id=custom_id)
+        button.callback = as_button_callback(callback) if custom_id.startswith("refresh:") else nav_callback(callback)
+        row.add_item(button)
+    persistent.add_item(row)
+    bot.add_view(persistent)
 
 
 # this is some common code which is run whether someone gets an achievement
@@ -476,7 +652,7 @@ async def achemb(
     message: discord.Message | discord.Interaction,
     ach_id: str,
     send_type: str,
-    author_string: discord.abc.User | None = None,
+    author_string: discord.abc.User | discord.Member | None = None,
 ) -> None:
     if not author_string:
         if isinstance(message, discord.Message):
@@ -487,102 +663,133 @@ async def achemb(
             return
     author = author_string.id
 
-    if not message.guild:
-        return
+    guild_id = get_guild_id(message)
+    profile = await Profile.get_or_create(guild_id=guild_id, user_id=author)
 
-    profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=author)
+    if ach_id == "failed_gambler":
+        assert isinstance(message, discord.Interaction)
+        await message.followup.send(
+            f"you lost all your money! get *+100 more cat dollars* whenever you complete the vote quest: {get_command_mention('battlepass')}", ephemeral=True
+        )
 
     if profile[ach_id]:
         return
 
+    if ach_id == "collecter":
+        assert isinstance(message, discord.Interaction)
+        await message.followup.send(
+            f"""You just unlocked {get_emoji("prism")} __Prisms__!
+These are *permanent* power-ups which have a chance to *bump your cat rarity* by one whenever you catch a cat.
+Each prism you craft will increase the chance by a *small amount for everyone*, **and by a larger amount for you**!
+The cost of making a Prism is *one of every cat type*.
+Head over to {get_command_mention("prism")} to learn more!""",
+            ephemeral=True,
+        )
+
     profile[ach_id] = True
-    await profile.save()
     log_stats("achievement", {"ach_id": ach_id})
     ach_data = ach_list[ach_id]
+    title = ach_data["title"]
     desc = ach_data["description"]
     if ach_id == "dataminer":
         desc = "Your head hurts -- you seem to have forgotten what you just did to get this."
 
-    username = author_string.name
+    username = author_string.mention
     if author_string == bot.user:
-        username = "Cat Bot (what)"
+        username += " (what)"
 
-    if ach_id != "thanksforplaying":
-        embed = (
-            discord.Embed(title=ach_data["title"], description=desc, color=Colors.green)
-            .set_author(
-                name="Achievement get!",
-                icon_url="https://wsrv.nl/?url=raw.githubusercontent.com/staring-cat/emojis/main/ach.png",
-            )
-            .set_footer(text=f"Unlocked by {username}")
-        )
-        embed2 = None
+    unlocks = [i["title"] for i in ach_list.values() if i["parent"] == ach_id]
+    if not unlocks:
+        unlocks_str = None
+    elif len(unlocks) > 3:
+        unlocks_str = f"-# Discovered {len(unlocks)} achievements"
     else:
-        embed = (
-            discord.Embed(
-                title="Catnip Addict",
-                description="Uncover the mafia's truth\nThanks for playing! ✨",
-                color=Colors.demonic,
-            )
-            .set_author(
-                name="Demonic achievement unlocked! 🌟",
-                icon_url="https://wsrv.nl/?url=raw.githubusercontent.com/staring-cat/emojis/main/demonic_ach.png",
-            )
-            .set_footer(text=f"Congrats to {username}!!")
+        unlocks_str = "\n".join(f"-# Discovered: {i}" for i in unlocks)
+
+    view = LayoutView(timeout=10)
+    if ach_data["difficulty"] != 6:
+        embed = Container(
+            f"{get_emoji('ach')} Achievement get!",
+            f"## {title}",
+            desc,
+            unlocks_str,
+            "===",
+            f"-# Unlocked by {username}",
+            accent_color=Colors.green,
+        )
+        view2 = None
+    else:
+        if ach_id == "thanksforplaying":
+            title = "Catnip Addict"
+            desc = "Uncover the mafia's truth"
+
+        embed = Container(
+            f"{get_emoji('demonic_ach')} Demonic achievement unlocked! 🌟",
+            f"## {title}",
+            desc + " ✨",
+            unlocks_str,
+            "===",
+            f"-# Congrats to {username}!!",
+            accent_color=Colors.demonic,
         )
 
-        embed2 = (
-            discord.Embed(
-                title="Catnip Addict",
-                description="Uncover the mafia's truth\nThanks for playing! ✨",
-                color=Colors.yellow,
-            )
-            .set_author(
-                name="Demonic achievement unlocked! 🌟",
-                icon_url="https://wsrv.nl/?url=raw.githubusercontent.com/staring-cat/emojis/main/demonic_ach.png",
-            )
-            .set_footer(text=f"Congrats to {username}!!")
-        )
+        view2 = LayoutView(timeout=10)
+        embed2 = embed.copy()
+        embed2.accent_color = Colors.yellow
+        view2.add_item(embed2)
+    view.add_item(embed)
 
+    await profile.save()
     result = None
-    server = await Server.get_or_create(server_id=message.guild.id)
+    server = await Server.get_or_create(server_id=guild_id)
     assert isinstance(message.channel, GuildMessageable)
-    do = not server.mute_achievements and await check_channel_setupped(server, message.channel)
+    mute = not await check_channel_setupped(server, message.channel)
+    # during cat rains, channel-visible achievement embeds get dmed instead to ratelimits
+    raining = send_type in ("reply", "send") and isinstance(message, discord.Message) and await is_rain_active(message.channel.id)
+    dm_sent = False
     try:
         if send_type == "ephemeral":
             assert isinstance(message, discord.Interaction)
-            await message.followup.send(embed=embed, ephemeral=True)
-        if send_type == "reply" and do:
+            result = await message.followup.send(view=view, ephemeral=True, wait=True)
+        if send_type == "reply":
             assert isinstance(message, discord.Message)
-            result = await message.reply(embed=embed)
-        if send_type == "send" and do:
-            result = await message.channel.send(embed=embed)
+            if raining:
+                result = await try_dm(author, view=view)
+                dm_sent = result is not None
+            if result is None:
+                result = await message.reply(view=view)
+        if send_type == "send":
+            if raining:
+                result = await try_dm(author, view=view)
+                dm_sent = result is not None
+            if result is None:
+                result = await message.channel.send(view=view)
         if send_type == "followup":
             assert isinstance(message, discord.Interaction)
-            await message.followup.send(embed=embed, ephemeral=not do)
+            result = await message.followup.send(view=view, ephemeral=mute, wait=True)
         if send_type == "response":
             assert isinstance(message, discord.Interaction)
-            await message.response.send_message(embed=embed, ephemeral=not do)
+            result = (await message.response.send_message(view=view, ephemeral=mute)).resource
         await progress(message, profile, "achievement")
         await finale(message, profile)
     except (discord.NotFound, discord.Forbidden):
         pass
 
     if result:
-        if embed2:
+        assert not isinstance(result, discord.InteractionCallbackActivityInstance)
+        if mute and send_type in ["reply", "send"] and not dm_sent:
+            await result.delete(delay=5)
+        elif ach_id == "curious" and not dm_sent:
+            await result.delete(delay=15)
+        elif view2:
             await asyncio.sleep(2)
-            await result.edit(embed=embed2)
+            await result.edit(view=view2)
             await asyncio.sleep(2)
-            await result.edit(embed=embed)
+            await result.edit(view=view)
             await asyncio.sleep(2)
-            await result.edit(embed=embed2)
+            await result.edit(view=view2)
             await asyncio.sleep(2)
-            await result.edit(embed=embed)
-
-        if server.auto_delete_achievements:
-            await result.delete(delay=10)
-        elif ach_id == "curious":
-            await result.delete(delay=30)
+            await result.edit(view=view)
 
 
 async def generate_quest(user: Profile, quest_type: str) -> None:
@@ -600,7 +807,7 @@ async def generate_quest(user: Profile, quest_type: str) -> None:
                 if prism_boost < 0.15:
                     continue
             case "achievement":
-                unlocked, _, _ = count_achievements(user)
+                unlocked, _ = count_achievements(user)
                 if unlocked > 30:
                     continue
         break
@@ -613,13 +820,40 @@ async def generate_quest(user: Profile, quest_type: str) -> None:
     await user.save()
 
 
-async def refresh_quests(user: Profile) -> None:
-    await user.refresh_from_db()
-    start_date = datetime.datetime(2024, 12, 1, tzinfo=datetime.timezone.utc)
+def get_current_season() -> int:
+    start_date = datetime.datetime(2024, 12, 1, tzinfo=datetime.UTC)
     current_date = discord.utils.utcnow() + datetime.timedelta(hours=4)
     full_months_passed = (current_date.year - start_date.year) * 12 + (current_date.month - start_date.month)
     if current_date.day < start_date.day:
         full_months_passed -= 1
+    return full_months_passed
+
+
+def get_next_season_start() -> int:
+    now = discord.utils.utcnow() + datetime.timedelta(hours=4)
+    if now.month == 12:
+        next_month = datetime.datetime(now.year + 1, 1, 1, tzinfo=datetime.UTC)
+    else:
+        next_month = datetime.datetime(now.year, now.month + 1, 1, tzinfo=datetime.UTC)
+    return int((next_month - datetime.timedelta(hours=4)).timestamp())
+
+
+def get_next_weekly_refresh() -> int:
+    now = discord.utils.utcnow() + datetime.timedelta(hours=4)
+    month_start = datetime.datetime(now.year, now.month, 1, tzinfo=datetime.UTC) - datetime.timedelta(hours=4)
+    month_start_ts = int(month_start.timestamp())
+    next_week = int((time.time() - month_start_ts) // 604800) + 1
+    next_season = get_next_season_start()
+    if next_week >= 4:
+        return next_season
+    next_refresh = month_start_ts + 604800 * next_week
+    return min(next_season, next_refresh)
+
+
+async def refresh_quests(user: Profile) -> None:
+    await user.refresh_from_db()
+    current_date = discord.utils.utcnow() + datetime.timedelta(hours=4)
+    full_months_passed = get_current_season()
     if user.season != full_months_passed:
         user.bp_history += f"{user.season},{user.battlepass},{user.progress};"
         user.battlepass = 0
@@ -635,11 +869,14 @@ async def refresh_quests(user: Profile) -> None:
         user.misc_cooldown = 1
         user.misc_reward = 0
 
-        user.weekly_quest = next(iter(config.battle["quests"]["weekly"].keys()))
+        user.weekly_quest = ""
         user.weekly_progress = 0
         user.weekly_cattypes = []
 
         user.season = full_months_passed
+        await user.save()
+    elif user.battlepass >= 10 and user.reminder_season == 0:
+        user.reminder_season = get_next_season_start()
         await user.save()
     if 12 * 3600 < user.vote_cooldown + 12 * 3600 < time.time():
         await generate_quest(user, "vote")
@@ -648,22 +885,30 @@ async def refresh_quests(user: Profile) -> None:
     if 12 * 3600 < user.misc_cooldown + 12 * 3600 < time.time():
         await generate_quest(user, "misc")
 
-    curr_weekly = config.battle["quests"]["weekly"][user.weekly_quest]
-    month_start = datetime.datetime(current_date.year, current_date.month, 1, tzinfo=datetime.timezone.utc) - datetime.timedelta(hours=4)
-    time_in_month = time.time() - int(month_start.timestamp())
-    if curr_weekly["start_time"] < time_in_month < curr_weekly["end_time"]:
-        return
-    user.weekly_progress = 0
-    for k, v in config.battle["quests"]["weekly"].items():
-        if v["start_time"] < time_in_month < v["end_time"]:
-            user.weekly_quest = k
-            await user.save()
-            return
+    # randomize weeklies seeded by guild_id
+    weeklies = random.Random(user.guild_id).sample(list(config.battle["quests"]["weekly"].keys()), 4)
+    weeklies.append("")
+    month_start = datetime.datetime(current_date.year, current_date.month, 1, tzinfo=datetime.UTC) - datetime.timedelta(hours=4)
+    week_number = int((time.time() - int(month_start.timestamp())) // 604800)
+    correct_weekly = weeklies[week_number]
+    if correct_weekly != user.weekly_quest:
+        server = await Server.get_or_create(server_id=user.guild_id)
+        if server.legacy_catching and correct_weekly == "bonus":
+            # i do NOT gaf of ensuring there wont be a duplicate "catch" weekly
+            correct_weekly = "catch"
+            if correct_weekly == user.weekly_quest:
+                # already set, no need to update
+                return
+        user.weekly_progress = 0
+        user.weekly_cattypes = []
+        user.weekly_quest = correct_weekly
+        await user.save()
 
 
 async def build_catch_quests(user: Profile, cattype: str, time_seconds: float, got_prism_boost: bool) -> list[str]:
     quests = ["3cats", "catch"]
     if cattype == "Fine":
+        quests.append("fine")
         quests.append("2fine")
     if cattype == "Good":
         quests.append("good")
@@ -671,7 +916,7 @@ async def build_catch_quests(user: Profile, cattype: str, time_seconds: float, g
         quests.append("under10")
     if time_seconds >= 0:
         quests.append("even" if int(time_seconds) % 2 == 0 else "odd")
-    if cattype and cattype not in ["Fine", "Nice", "Good"]:
+    if cattype not in ["Fine", "Nice", "Good"]:
         quests.append("rare+")
     if got_prism_boost:
         quests.append("prism")
@@ -685,8 +930,16 @@ async def build_catch_quests(user: Profile, cattype: str, time_seconds: float, g
         elif cattype == "Nice" and user.catch_progress in [0, 1]:
             quests.append("finenice")
             quests.append("finenice")
+    if cattypes.index(cattype) > 4:
+        quests.append("wild+")
     if cattypes.index(cattype) > 8:
         quests.append("brave+")
+    if cattypes.index(cattype) > 11:
+        quests.append("superior+")
+    if cattype == "Rare":
+        quests.append("rare")
+    if cattype == "Sus":
+        quests.append("sus")
     if user.weekly_quest == "different":
         idx = cattypes.index(cattype)
         current = user.weekly_cattypes.copy()
@@ -704,6 +957,12 @@ async def multi_progress(message: discord.Message | discord.Interaction, user: P
     for quest in quests:
         if return_user := await progress(message, user, quest, is_belated, False):
             user = return_user
+
+
+class LevelData(TypedDict):
+    xp: int
+    reward: str
+    amount: int
 
 
 async def progress(message: discord.Message | discord.Interaction, user: Profile, quest: str, is_belated: bool = False, refetch: bool = True) -> Profile:
@@ -732,13 +991,15 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
 
         # Weekdays 0 Mon - 6 Sun
         # double vote xp rewards if Friday, Saturday or Sunday
-        voted_at = datetime.datetime.fromtimestamp(global_user.vote_time_topgg, tz=datetime.timezone.utc)
+        voted_at = datetime.datetime.fromtimestamp(global_user.vote_time_topgg, tz=datetime.UTC)
         if voted_at.weekday() >= 4:
             user.vote_reward *= 2
 
         streak_data = get_streak_reward(global_user.vote_streak)
         if streak_data["reward"]:
             user[f"pack_{streak_data['reward']}"] += 1
+
+        user.casino_balance += 100
 
         current_xp = user.progress + user.vote_reward
     elif user.misc_quest == quest:
@@ -759,7 +1020,9 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
         if user.weekly_progress >= quest_data["progress"]:
             user.weekly_progress = quest_data["progress"]
             current_xp = user.progress + 2000
-            user.scratchcards += 1
+            user.pack_lucky += 1
+            user.reminder_weekly = get_next_weekly_refresh()
+            await achemb(message, "weekly_demon", "send")
     else:
         return user
 
@@ -772,11 +1035,12 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
     log_stats("quest", {"quest": quest})
     old_xp = user.progress
     level_complete_embeds = []
+
     if user.battlepass >= len(config.battle["seasons"][str(user.season)]):
-        level_data = {"xp": 2000, "reward": "Mystery", "amount": 1}
+        level_data: LevelData = {"xp": 2000, "reward": "Mystery", "amount": 1}
         level_text = "Extra Rewards"
     else:
-        level_data = config.battle["seasons"][str(user.season)][user.battlepass]
+        level_data: LevelData = config.battle["seasons"][str(user.season)][user.battlepass]
         level_text = f"Level {user.battlepass + 1}"
 
     new_level_text = None
@@ -786,9 +1050,10 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
         active_level_data = level_data
         while xp_progress >= active_level_data["xp"]:
             user.battlepass += 1
+            if user.battlepass >= 10 and user.reminder_season == 0:
+                user.reminder_season = get_next_season_start()
             xp_progress -= active_level_data["xp"]
             user.progress = xp_progress
-            cat_emojis = None
             pack_chosen = None
             if active_level_data["reward"] in cattypes:
                 user[f"cat_{active_level_data['reward']}"] += active_level_data["amount"]
@@ -803,31 +1068,28 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
                 user[f"pack_{active_level_data['reward'].lower()}"] += 1
             await user.save()
 
-            if not cat_emojis:
-                if active_level_data["reward"] == "Rain":
-                    description = f"You got ☔ {active_level_data['amount']} rain minutes!"
-                elif active_level_data["reward"] in cattypes:
-                    description = (
-                        f"You got {get_emoji(active_level_data['reward'].lower() + 'cat')} {active_level_data['amount']} {active_level_data['reward']}!"
-                    )
-                elif pack_chosen:
-                    description = f"You got a {get_emoji('mysterypack')} -> {get_emoji(pack_chosen.lower() + 'pack')} {pack_chosen} pack! Do /packs to open it!"
-                else:
-                    description = (
-                        f"You got a {get_emoji(active_level_data['reward'].lower() + 'pack')} {active_level_data['reward']} pack! Do /packs to open it!"
-                    )
-                title = f"Level {user.battlepass} Complete!"
+            packs_ping = get_command_mention("packs")
+            if active_level_data["reward"] == "Rain":
+                description = f"You got ☔ {active_level_data['amount']} Rain Minutes!"
+            elif active_level_data["reward"] in cattypes:
+                description = f"You got {get_emoji(active_level_data['reward'].lower() + 'cat')} {active_level_data['amount']} {active_level_data['reward']}!"
+            elif pack_chosen:
+                description = (
+                    f"You got a {get_emoji('mysterypack')} -> {get_emoji(pack_chosen.lower() + 'pack')} {pack_chosen} pack!\nDo {packs_ping} to open it!"
+                )
             else:
-                description = f"You got {cat_emojis}!"
-                title = "Bonus Complete!"
-            embed_level_up = discord.Embed(title=title, description=description, color=Colors.yellow)
+                description = (
+                    f"You got a {get_emoji(active_level_data['reward'].lower() + 'pack')} {active_level_data['reward']} pack!\nDo {packs_ping} to open it!"
+                )
+            title = f"Level {user.battlepass} Complete!"
+            embed_level_up = Container(f"## {title}", description, accent_color=Colors.yellow)
             level_complete_embeds.append(embed_level_up)
 
             if user.battlepass >= len(config.battle["seasons"][str(user.season)]):
-                active_level_data = {"xp": 2000, "reward": "Mystery", "amount": 1}
+                active_level_data: LevelData = {"xp": 2000, "reward": "Mystery", "amount": 1}
                 new_level_text = "Extra Rewards"
             else:
-                active_level_data = config.battle["seasons"][str(user.season)][user.battlepass]
+                active_level_data: LevelData = config.battle["seasons"][str(user.season)][user.battlepass]
                 new_level_text = f"Level {user.battlepass + 1}"
 
         assert new_level_text is not None
@@ -855,23 +1117,28 @@ async def progress(message: discord.Message | discord.Interaction, user: Profile
         )
 
     if is_belated:
-        embed_progress.set_footer(text="For catching late")
+        embed_progress.add_item(TextDisplay("-# For catching late"))
     elif bot.user and user.user_id == bot.user.id:
-        embed_progress.set_footer(text="im so good at this")
+        embed_progress.add_item(TextDisplay("-# im so good at this"))
 
-    assert message.guild is not None
     assert isinstance(message.channel, GuildMessageable)
-    server = await Server.get_or_create(server_id=message.guild.id)
+    server = await Server.get_or_create(server_id=user.guild_id)
     if await check_channel_setupped(server, message.channel):
-        if level_complete_embeds:
-            await message.channel.send(f"<@{user.user_id}>", embeds=level_complete_embeds + [embed_progress])
-        else:
-            await message.channel.send(f"<@{user.user_id}>", embed=embed_progress)
+        view = LayoutView(timeout=1)
+        view.add_item(TextDisplay(f"<@{user.user_id}>"))
+        for embed in level_complete_embeds:
+            view.add_item(embed)
+        view.add_item(embed_progress)
+        if await is_rain_active(message.channel.id) and await try_dm(user.user_id, view=view):
+            return user
+        await message.channel.send(view=view)
 
     return user
 
 
-async def progress_embed(user: Profile, level_data: dict, current_xp: int, old_xp: int, quest_data: dict, diff: int, level_text: str) -> discord.Embed:
+async def progress_embed(
+    user: Profile, level_data: LevelData, current_xp: int, old_xp: int, quest_data: dict, diff: int, level_text: str
+) -> discord.ui.Container:
     percentage_before = int(old_xp / level_data["xp"] * 10)
     percentage_after = int(current_xp / level_data["xp"] * 10)
     percenteage_left = 10 - percentage_after
@@ -897,15 +1164,16 @@ async def progress_embed(user: Profile, level_data: dict, current_xp: int, old_x
     if streak_data["reward"] and "top.gg" in quest_data["title"]:
         streak_reward = f"\n🔥 **Streak Bonus!** +1 {streak_data['emoji']} {streak_data['reward'].capitalize()} pack"
     elif quest_data in config.battle["quests"]["weekly"].values():
-        streak_reward = "\n🍀 **Weekly Quest!** +1 /scratch card!"
+        streak_reward = f"\n🍀 **Weekly Quest!** +1 {get_emoji('luckypack')} Lucky pack!"
     else:
         streak_reward = ""
 
-    return discord.Embed(
-        title=f"✅ {title}",
-        description=f"{progress_line} {reward_text}\n{current_xp}/{level_data['xp']} XP (+{diff}){streak_reward}",
-        color=Colors.green,
-    ).set_author(name="/battlepass " + level_text)
+    return Container(
+        f"-# {get_command_mention('battlepass')} {level_text}",
+        f"## ✅ {title}",
+        f"{progress_line} {reward_text}\n{current_xp}/{level_data['xp']} XP (+{diff}){streak_reward}",
+        accent_color=Colors.green,
+    )
 
 
 def get_streak_reward(streak: int) -> dict:
@@ -919,6 +1187,18 @@ def get_streak_reward(streak: int) -> dict:
         return {"reward": "gold", "emoji": get_emoji("goldpack"), "done_emoji": get_emoji("goldpack_claimed")}
     else:
         return {"reward": None, "emoji": "⬛", "done_emoji": get_emoji("staring_square")}
+
+
+def get_streak_extend_time(vote_streak: int) -> int:
+    if vote_streak < 10:
+        return 24
+    if vote_streak < 20:
+        return 36
+    if vote_streak < 50:
+        return 48
+    if vote_streak < 100:
+        return 60
+    return 72
 
 
 # handle curious people clicking buttons
@@ -938,9 +1218,7 @@ async def debt_cutscene(message: discord.Interaction, user: Profile) -> None:
     if user.debt_seen:
         return
 
-    user.debt_seen = True
-    await user.save()
-
+    await achemb(message, "debt_seen", "ephemeral")
     for debt_msg in data.debt_msgs:
         await asyncio.sleep(4)
         await message.followup.send(debt_msg, ephemeral=True)
@@ -952,8 +1230,8 @@ async def finale(message: discord.Interaction | discord.Message, user: Profile) 
         return
 
     # check ach req
-    unlocked, _, hidden_count = count_achievements(user)
-    if unlocked < len(ach_names) - hidden_count:
+    unlocked, total = count_achievements(user)
+    if unlocked != total:
         return
 
     if isinstance(message, discord.Message):
@@ -974,45 +1252,22 @@ async def finale(message: discord.Interaction | discord.Message, user: Profile) 
     await asyncio.sleep(3)
     await message.channel.send("...actually did it.")
     await asyncio.sleep(3)
-    await message.channel.send(
-        embed=discord.Embed(
-            title="True Ending achieved!",
-            description="You are finally free.",
-            color=Colors.rose,
+    view = LayoutView(timeout=1)
+    view.add_item(
+        Container(
+            f"{get_emoji('staring_cat')} All achievements complete!",
+            "## True Ending achieved!",
+            "You are finally free.",
+            f"-# Congrats to {author_string.mention}!",
+            accent_color=Colors.rose,
         )
-        .set_author(
-            name="All achievements complete!",
-            icon_url="https://wsrv.nl/?url=raw.githubusercontent.com/milenakos/cat-bot/main/images/cat.png",
-        )
-        .set_footer(text=f"Congrats to {author_string}")
     )
+    await message.channel.send(view=view)
 
 
-# function to autocomplete cat_type choices for /givecat, and /forcespawn, which also allows more than 25 options
+# function to autocomplete cat_type choices for /givecat, which also allows more than 25 options
 async def cat_type_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
     return [discord.app_commands.Choice(name=choice, value=choice) for choice in [*cattypes, "Random"] if current.lower() in choice.lower()][:25]
-
-
-# extended autocomplete for /givecat that also includes server-specific currencies, packs, scratchcards, and prisms
-async def givecat_item_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
-    choices = [discord.app_commands.Choice(name=choice, value=choice) for choice in [*cattypes, "Random"] if current.lower() in choice.lower()]
-    for pack in data.pack_data:
-        if current.lower() in pack["name"].lower() + " pack":
-            choices.append(discord.app_commands.Choice(name=f"{pack['name']} Pack", value=pack["name"].lower()))
-    extra = [("Scratchcards", "scratchcards"), ("Prism", "prism")] + [(f"{info['label']}s", name) for name, info in CURRENCIES.items()]
-    for name, value in extra:
-        if current.lower() in value:
-            choices.append(discord.app_commands.Choice(name=name, value=value))
-    return choices[:25]
-
-
-# function to autocomplete /cat, it only shows the cats you have
-async def cat_command_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
-    assert interaction.guild is not None
-    user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
-    return [discord.app_commands.Choice(name=choice, value=choice) for choice in cattypes if current.lower() in choice.lower() and user[f"cat_{choice}"] > 0][
-        :25
-    ]
 
 
 async def lb_type_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
@@ -1041,8 +1296,6 @@ async def gift_autocomplete(interaction: discord.Interaction, current: str) -> l
             choices.append(discord.app_commands.Choice(name=f"{choice} (x{user[f'cat_{choice}']})", value=choice))
     if current.lower() in "rain" and actual_user.rain_minutes > 0:
         choices.append(discord.app_commands.Choice(name=f"Rain ({actual_user.rain_minutes} {plural('minute', actual_user.rain_minutes)})", value="rain"))
-    if current.lower() in "scratchcards" and user.scratchcards > 0:
-        choices.append(discord.app_commands.Choice(name=f"Scratchcards (x{user.scratchcards})", value="scratchcards"))
     for name, info in CURRENCIES.items():
         if current.lower() in name and user[info["field"]] > 0:
             choices.append(discord.app_commands.Choice(name=f"{info['label']}s (x{user[info['field']]:,})", value=name))
@@ -1052,15 +1305,6 @@ async def gift_autocomplete(interaction: discord.Interaction, current: str) -> l
             pack_amount = user[f"pack_{pack_name.lower()}"]
             choices.append(discord.app_commands.Choice(name=f"{pack_name} pack (x{pack_amount})", value=pack_name.lower()))
     return choices[:25]
-
-
-# function to autocomplete achievement choice for /giveachievement, which also allows more than 25 options
-async def ach_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
-    return [
-        discord.app_commands.Choice(name=val["title"], value=key)
-        for (key, val) in ach_list.items()
-        if (alnum(current) in alnum(key) or alnum(current) in alnum(val["title"]))
-    ][:25]
 
 
 # function to convert a snowflake to "X days ago"
@@ -1102,12 +1346,11 @@ async def spawn_cat(ch_id: int, localcat: str | None = None, force_spawn: bool =
     if not localcat:
         localcat = random.choices(cattypes, weights=list(data.type_dict.values()))[0]
     icon = get_emoji(localcat.lower() + "cat")
-    file = discord.File(
-        f"assets/images/spawn/{localcat.lower()}_cat.png",
-    )
+    image_path = f"{config.GIT_REPO_LINK}/assets/images/spawn/{localcat.lower()}_cat.webp"
     channeley = bot.get_partial_messageable(ch_id)
 
     appearstring = '{emoji} {type} cat has appeared! Type "cat" to catch it!' if not channel.appear else channel.appear
+    appearstring = appearstring.replace("{emoji}", str(icon)).replace("{type}", localcat)
 
     if ch_id in temp_spawns_storage:
         return "cat spawn already in progress"
@@ -1115,11 +1358,10 @@ async def spawn_cat(ch_id: int, localcat: str | None = None, force_spawn: bool =
     temp_spawns_storage.add(ch_id)
 
     try:
-        message_is_sus = await channeley.send(
-            appearstring.replace("{emoji}", str(icon)).replace("{type}", localcat),
-            file=file,
-            allowed_mentions=discord.AllowedMentions.all(),
-        )
+        view = LayoutView(timeout=1)
+        view.add_item(TextDisplay(appearstring))
+        view.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(image_path)))
+        message_is_sus = await channeley.send(view=view, allowed_mentions=discord.AllowedMentions.all())
     except discord.Forbidden as e:
         await channel.delete()
         temp_spawns_storage.discard(ch_id)
@@ -1134,6 +1376,8 @@ async def spawn_cat(ch_id: int, localcat: str | None = None, force_spawn: bool =
         temp_spawns_storage.discard(ch_id)
         return str(e)
 
+    if channel.cat_rains:
+        temp_message_storage.add(message_is_sus.id)
     config.belated_catchers.pop(ch_id, None)
     channel.cat = message_is_sus.id
     channel.yet_to_spawn = 0
@@ -1141,40 +1385,48 @@ async def spawn_cat(ch_id: int, localcat: str | None = None, force_spawn: bool =
     channel.cattype = localcat
     await channel.save()
     temp_spawns_storage.discard(ch_id)
-    log_stats("spawn", {"forced": str(force_spawn)})
-    return f"ok, now i will send cats in <#{ch_id}>"
+    log_stats("spawn")
+    return f"ok, now i will send cats in <#{ch_id}>\nrun `/mod forget` to undo this"
 
 
-async def postpone_reminder(interaction: discord.Interaction) -> None:
-    if not interaction.custom_id:
-        return
-    reminder_type = interaction.custom_id
-    if reminder_type == "vote":
-        user = await User.get_or_create(user_id=interaction.user.id)
-        user.reminder_vote = int(time.time()) + 30 * 60
-        await user.save()
-    else:
-        guild_id = reminder_type.split("_")[1]
-        user = await Profile.get_or_create(guild_id=int(guild_id), user_id=interaction.user.id)
-        if reminder_type.startswith("catch"):
-            user.reminder_catch = int(time.time()) + 30 * 60
-        else:
-            user.reminder_misc = int(time.time()) + 30 * 60
-        await user.save()
-    log_stats("postpone_reminder", {"reminder_type": reminder_type})
-    await interaction.response.send_message(f"ok, i will remind you <t:{int(time.time()) + 30 * 60}:R>", ephemeral=True)
+async def resolve_reminder_guild_name(guild_id: int) -> str:
+    guild = await Server.get_or_create(server_id=guild_id)
+    try:
+        if not guild.name:
+            guild.name = (await bot.fetch_guild(guild_id)).name
+            await guild.save()
+    except Exception:
+        guild.name = "Unknown Server"
+        await guild.save()
+    return guild.name
 
 
 async def send_quest_reminders(quest_type: str, start_time: int) -> None:
     reminder_count = 0
     while True:
-        user = await Profile.collect(
-            f"(reminders_enabled = true AND reminder_{quest_type} != 0) AND "
-            f"(({quest_type}_cooldown != 0 AND {quest_type}_cooldown + 43200 < {start_time}) OR (reminder_{quest_type} > 1 AND reminder_{quest_type} < {start_time})) LIMIT 1",
+        record = await _get_pool().fetchrow(
+            f"""
+            WITH due AS (
+                SELECT id
+                FROM profile
+                WHERE reminders_enabled = true AND reminder_{quest_type} != 0
+                    AND (({quest_type}_cooldown != 0 AND {quest_type}_cooldown + 43200 < $1)
+                    OR (reminder_{quest_type} > 1 AND reminder_{quest_type} < $1))
+                ORDER BY reminder_{quest_type}
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE profile AS p
+            SET reminder_{quest_type} = 0
+            FROM due
+            WHERE p.id = due.id
+            RETURNING p.*
+            """,
+            start_time,
         )
-        if not user or not user[0]:
+        if not record:
             break
-        user = user[0]
+        user = Profile(record)
         await asyncio.sleep(0.2)
 
         await refresh_quests(user)
@@ -1189,40 +1441,238 @@ async def send_quest_reminders(quest_type: str, start_time: int) -> None:
         )
 
         view = View(timeout=VIEW_TIMEOUT)
-        button = Button(label="Postpone", custom_id=f"{quest_type}_{user.guild_id}")
-        button.callback = postpone_reminder
-        view.add_item(button)
+        jump_button = Button(label="Jump", url=f"https://discord.com/channels/{user.guild_id}")
+        view.add_item(jump_button)
 
-        guild = await Server.get_or_create(server_id=user.guild_id)
-        try:
-            if not guild.name:
-                guild.name = (await bot.fetch_guild(user.guild_id)).name
-                await guild.save()
-        except Exception:
-            guild.name = "Unknown Server"
-            await guild.save()
+        guild_name = await resolve_reminder_guild_name(user.guild_id)
 
         try:
             user_user = await User.get_or_create(user_id=user.user_id)
             user_dm = await fetch_dm_channel(user_user)
-            await user_dm.send(f"A new quest is available in {guild.name}!", embed=embed, view=view)
+            await user_dm.send(f"A new quest is available in {guild_name}!", embed=embed, view=view)
         except Exception:
             pass
-        user[f"reminder_{quest_type}"] = 0
         reminder_count += 1
-        await user.save()
 
     log_stats("reminders", {"type": quest_type}, reminder_count)
+
+
+async def send_season_reminders(start_time: int) -> None:
+    reminder_count = 0
+    while True:
+        record = await _get_pool().fetchrow(
+            """
+            WITH due AS (
+                SELECT id
+                FROM profile
+                WHERE reminders_enabled = true AND reminder_season != 0 AND reminder_season < $1
+                ORDER BY reminder_season
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE profile AS p
+            SET reminder_season = 0
+            FROM due
+            WHERE p.id = due.id
+            RETURNING p.*
+            """,
+            start_time,
+        )
+        if not record:
+            break
+        user = Profile(record)
+        await asyncio.sleep(0.2)
+
+        await refresh_quests(user)
+        await user.refresh_from_db()
+
+        view = View(timeout=1)
+        jump_button = Button(label="Jump", url=f"https://discord.com/channels/{user.guild_id}")
+        view.add_item(jump_button)
+
+        guild_name = await resolve_reminder_guild_name(user.guild_id)
+        try:
+            user_user = await User.get_or_create(user_id=user.user_id)
+            user_dm = await fetch_dm_channel(user_user)
+            await user_dm.send(
+                f"A new Cattlepass season has started in {guild_name}! {get_command_mention('battlepass')}",
+                view=view,
+            )
+        except Exception:
+            pass
+        reminder_count += 1
+
+    log_stats("reminders", {"type": "season"}, reminder_count)
+
+
+async def send_weekly_reminders(start_time: int) -> None:
+    reminder_count = 0
+    while True:
+        record = await _get_pool().fetchrow(
+            """
+            WITH due AS (
+                SELECT id
+                FROM profile
+                WHERE reminders_enabled = true AND reminder_weekly != 0 AND reminder_weekly < $1
+                ORDER BY reminder_weekly
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE profile AS p
+            SET reminder_weekly = 0
+            FROM due
+            WHERE p.id = due.id
+            RETURNING p.*
+            """,
+            start_time,
+        )
+        if not record:
+            break
+        user = Profile(record)
+        await asyncio.sleep(0.2)
+
+        await refresh_quests(user)
+        await user.refresh_from_db()
+
+        if not user.weekly_quest:
+            continue
+
+        quest_data = config.battle["quests"]["weekly"][user.weekly_quest]
+        title = quest_data["title"]
+        if user.weekly_quest == "bonus":
+            title = "Complete 2 bonus minigames"
+        embed = discord.Embed(
+            title=f"{get_emoji(quest_data['emoji'])} {title}",
+            description=f"Reward: **2000** XP + 1 {get_emoji('luckypack')} Lucky pack",
+            color=Colors.green,
+        )
+
+        view = View(timeout=1)
+        jump_button = Button(label="Jump", url=f"https://discord.com/channels/{user.guild_id}")
+        view.add_item(jump_button)
+
+        guild_name = await resolve_reminder_guild_name(user.guild_id)
+        try:
+            user_user = await User.get_or_create(user_id=user.user_id)
+            user_dm = await fetch_dm_channel(user_user)
+            await user_dm.send(f"A new weekly quest is available in {guild_name}!", embed=embed, view=view)
+        except Exception:
+            pass
+        reminder_count += 1
+
+    log_stats("reminders", {"type": "weekly"}, reminder_count)
+
+
+async def update_snake(snake_data: Snake) -> None:
+    sleep_time = snake_data.next_update - time.time()
+    if sleep_time > 0:
+        await asyncio.sleep(sleep_time)
+    if murdered:
+        return
+
+    await snake_data.refresh_from_db()
+
+    vote_reset_list = [0, 0, 0, -100]
+    random.shuffle(vote_reset_list)
+
+    valid_coords = {y * 10 + x for y in range(8) for x in range(8)}
+    move_mappings = {-10: "⬆️", 10: "⬇️", -1: "⬅️", 1: "➡️"}
+
+    snake_data.next_update = round(time.time() - (time.time() % 3600) + 3600)
+
+    voter_ids = {p.user_id for p in await Profile.collect_limit(["user_id"], "voted_snake = true")}
+    await _get_pool().execute("UPDATE profile SET voted_snake = false WHERE voted_snake = true;")
+
+    if not snake_data.active:
+        # reset game
+        snake_data.pieces = [random.randint(0, 7) * 10 + random.randint(0, 7)]
+        snake_data.apple = random.randint(0, 7) * 10 + random.randint(0, 7)
+        while snake_data.apple == snake_data.pieces[0]:
+            snake_data.apple = random.randint(0, 7) * 10 + random.randint(0, 7)
+        snake_data.votes_left, snake_data.votes_up, snake_data.votes_down, snake_data.votes_right = vote_reset_list
+        snake_data.active = True
+        snake_data.dead = False
+        await snake_data.save()
+        return
+
+    vote_results = {(-1, 0): snake_data.votes_up, (1, 0): snake_data.votes_down, (0, -1): snake_data.votes_left, (0, 1): snake_data.votes_right}
+    first, second, _, fourth = list(dict(sorted(vote_results.items(), key=lambda item: item[1], reverse=True)).items())
+    if first[1] <= 0 or first[1] <= second[1] * 1.15:
+        # tie
+        winner = fourth[0]
+    else:
+        # no tie
+        winner = first[0]
+
+    move_emoji = move_mappings[winner[0] * 10 + winner[1]]
+    pieces = snake_data.pieces.copy()
+    coords = pieces[-1]
+    y, x = coords // 10 + winner[0], coords % 10 + winner[1]
+    new_coords = y * 10 + x
+    if not (0 <= y < 8 and 0 <= x < 8):
+        # wall hit
+        snake_data.active = False
+        snake_data.dead = True
+        await snake_data.save()
+        await snake_dms(voter_ids, f"{move_emoji}💀 The snake has hit the wall!")
+        return
+
+    apple_y, apple_x = snake_data.apple // 10, snake_data.apple % 10
+    if apple_y == y and apple_x == x:
+        # apple eat
+        pieces.append(new_coords)
+        apple_options = list(valid_coords - set(pieces))
+        if not apple_options:
+            # win!
+            snake_data.active = False
+            await snake_data.save()
+            await snake_dms(voter_ids, f"{move_emoji}🎉 You won!")
+            return
+        snake_data.apple = random.choice(apple_options)
+        move_emoji += "🍎"
+    else:
+        # normal move
+        pieces.append(new_coords)
+        pieces.pop(0)
+        if new_coords in pieces[:-1]:
+            # tail hit
+            snake_data.active = False
+            snake_data.dead = True
+            await snake_data.save()
+            await snake_dms(voter_ids, f"{move_emoji}💀 The snake has hit it's tail!")
+            return
+
+    snake_data.pieces = pieces
+    snake_data.votes_left, snake_data.votes_up, snake_data.votes_down, snake_data.votes_right = vote_reset_list
+    await snake_data.save()
+    await snake_dms(voter_ids, f"{move_emoji} The snake has moved!")
+
+
+async def snake_dms(voter_ids: set[int], msg: str) -> None:
+    for uid in list(voter_ids):
+        try:
+            user = await User.get_or_create(user_id=uid)
+            if not user.snake_dms:
+                continue
+            user_dm = await fetch_dm_channel(user)
+            await user_dm.send(msg)
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
 
 
 # a loop for various maintenance which is ran every minute
 async def background_loop() -> None:
     global pointlaugh_ratelimit, reactions_ratelimit, loop_count, last_vote_cursor, server_count, emojis
 
+    current_loop = loop_count
+    loop_count += 1
+
     pointlaugh_ratelimit = {}
     reactions_ratelimit = {}
+    temp_message_queue.clear()
 
-    for store in (catchcooldown, fakecooldown, customcatcooldown, casino_lock, slots_lock, fish_lock, temp_catches_storage, temp_spawns_storage):
+    for store in (catchcooldown, fakecooldown, customcatcooldown, casino_lock, fish_lock, temp_catches_storage, temp_spawns_storage):
         store.expire(time.time())
 
     # clean up anything older than 5 minutes
@@ -1236,35 +1686,33 @@ async def background_loop() -> None:
     except Exception:
         pass
 
-    if config.CLUSTERING:
-        try:
-            async with aiohttp.ClientSession() as session, session.get("http://localhost:7878/metrics") as response:
-                metrics_data = await response.text()
-                server_count = 0
-                for line in metrics_data.split("\n"):
-                    if line.startswith("gateway_cache_guilds{shard="):
-                        if "NaN" in line:
-                            continue
-                        server_count += int(line.split(" ")[1])
-        except Exception:
-            pass
-    else:
-        server_count = len(bot.guilds)
+    try:
+        if current_loop % 10 == 0:
+            raise NotImplementedError
+        app_info = await bot.application_info()
+        approx_server_count = app_info.approximate_guild_count
+        if approx_server_count < 10_000:
+            server_count = f"{approx_server_count:,}"
+        elif approx_server_count < 100_000:
+            server_count = f"{approx_server_count / 1000:,.1f}K"
+        else:
+            server_count = f"{approx_server_count // 1000:,}K"
+        await bot.change_presence(activity=discord.CustomActivity(name=f"Catting in {server_count} servers"))
+    except Exception:
+        approx_server_count = None
 
-    await bot.change_presence(activity=discord.CustomActivity(name=f"Catting in {server_count:,} servers"))
     if config.CLUSTERING and not config.CLUSTERING_ZERO:
-        loop_count += 1
         return
 
     if config.TOP_GG_MODERN_TOKEN:
         try:
             async with aiohttp.ClientSession() as session:
-                if not config.MIN_SERVER_SEND or server_count > config.MIN_SERVER_SEND:
+                if approx_server_count and (not config.MIN_SERVER_SEND or approx_server_count > config.MIN_SERVER_SEND):
                     # send server count to top.gg
                     r = await session.post(
                         "https://top.gg/api/v1/projects/@me/metrics",
                         headers={"Authorization": f"Bearer {config.TOP_GG_MODERN_TOKEN}"},
-                        json={"server_count": server_count},
+                        json={"server_count": approx_server_count},
                     )
                     r.close()
 
@@ -1307,11 +1755,13 @@ async def background_loop() -> None:
 
     assert bot.user is not None
 
+    # refresh snake
+    snake_data = await Snake.get_or_create(id=1)
+    if snake_data.next_update - time.time() < 58:
+        bot.loop.create_task(update_snake(snake_data))
+
     # refresh materialized view
     await _get_pool().execute("REFRESH MATERIALIZED VIEW CONCURRENTLY profile_sums_mv;")
-
-    # fetch stock prices from CoinGecko
-    await refresh_stock_prices()
 
     # revive dead catch loops
     counter = 0
@@ -1346,10 +1796,6 @@ async def background_loop() -> None:
         )
         view.add_item(button)
 
-        button = Button(label="Postpone", custom_id="vote")
-        button.callback = postpone_reminder
-        view.add_item(button)
-
         try:
             user_dm = await fetch_dm_channel(user)
             await user_dm.send(
@@ -1359,8 +1805,12 @@ async def background_loop() -> None:
         except Exception:
             pass
 
-        # no repeat reminers for now
-        user.reminder_vote = 0
+        next_reminder = int(time.time()) + 12 * 3600
+        streak_expires = user.vote_time_topgg + get_streak_extend_time(user.vote_streak) * 3600
+        if user.vote_streak > 20 and next_reminder < streak_expires:
+            user.reminder_vote = next_reminder
+        else:
+            user.reminder_vote = 0
         reminder_count += 1
         await user.save()
 
@@ -1369,6 +1819,8 @@ async def background_loop() -> None:
     # catch and misc quest reminders
     await send_quest_reminders("catch", start_time)
     await send_quest_reminders("misc", start_time)
+    await send_season_reminders(start_time)
+    await send_weekly_reminders(start_time)
 
     # manual reminders
     async for reminder in Reminder.filter("time < $1", time.time()):
@@ -1381,32 +1833,10 @@ async def background_loop() -> None:
             pass
         await reminder.delete()
 
-    # db backups
+    # pulses
     if config.BACKUP_ID:
         backupchannel = bot.get_partial_messageable(config.BACKUP_ID)
-
-        if loop_count % 60 == 0:
-            backup_file = "./backup.dump"
-            try:
-                os.remove(backup_file)
-            except Exception:
-                pass
-
-            try:
-                process = await asyncio.create_subprocess_shell(f"PGPASSWORD={config.DB_PASS} pg_dump -U cat_bot -Fc -Z 9 -f {backup_file} cat_bot")
-                await process.wait()
-
-                if exportbackup:
-                    await bot.loop.run_in_executor(None, exportbackup.export)
-                    await backupchannel.send(f"In {server_count:,} servers, loop {loop_count}.\nBackup exported.")
-                else:
-                    await backupchannel.send(f"In {server_count:,} servers, loop {loop_count}.", file=discord.File(backup_file))
-            except Exception as e:
-                logger.warning(f"Error during backup: {e}")
-        else:
-            await backupchannel.send(f"In {server_count:,} servers, loop {loop_count}.")
-
-    loop_count += 1
+        await backupchannel.send(f"In {server_count} servers, loop {current_loop}.")
 
 
 async def on_connect() -> None:
@@ -1431,7 +1861,7 @@ async def on_connect() -> None:
 
 # some code which is run when bot is started
 async def on_ready() -> None:
-    global OWNER_ID, on_ready_debounce, gen_credits
+    global OWNER_ID, on_ready_debounce, gen_credits, public_key
     if on_ready_debounce:
         return
     on_ready_debounce = True
@@ -1442,6 +1872,7 @@ async def on_ready() -> None:
             OWNER_ID = appinfo.team.owner_id
         else:
             OWNER_ID = appinfo.owner.id
+        public_key = VerifyKey(bytes.fromhex(appinfo.verify_key))
 
     # fetch github contributors
     url = "https://api.github.com/repos/milenakos/cat-bot/contributors"
@@ -1452,7 +1883,7 @@ async def on_ready() -> None:
             data = await response.json()
             for contributor in data:
                 login = contributor["login"].replace("_", r"\_")
-                if login not in ["milenakos", "ImgBotApp", "Neoexm"]:
+                if login not in ["milenakos", "ImgBotApp", "imgbot[bot]", "Neoexm"]:
                     contributors.append(login)
         else:
             logger.warning(f"Error: {response.status} - {await response.text()}")
@@ -1462,11 +1893,11 @@ async def on_ready() -> None:
             "Made by **Lia Milenakos**",
             "With contributions from **" + ", ".join(contributors) + "**",
             "Original Cat Image: **pathologicals**",
-            "APIs: **catfact.ninja, weilbyte.dev, wordnik.com, thecatapi.com**",
-            "Open Source Projects: **[discord.py](https://github.com/Rapptz/discord.py), [asyncpg](https://github.com/MagicStack/asyncpg), [gateway-proxy](https://github.com/Gelbpunkt/gateway-proxy)**",
+            "APIs: **weilbyte.dev, the-trivia-api.com, wordnik.com**",
+            "Open Source Projects: **[discord.py](https://github.com/Rapptz/discord.py), [asyncpg](https://github.com/MagicStack/asyncpg)**",
             "Art, suggestions, and a lot more: **TheTrashCell**",
             "Banner art: **2braincelledcreature**",
-            "Testers: **aflyde, azalichia, amethystultrakill, thetrashcell, ruby404._., sior_.**",
+            "Testers: **aflyde, azalichia, amethystultrakill, thetrashcell, ruby404.\\_., meryl.\\_n**",
             "Enjoying the bot: **You <3**",
         ]
     )
@@ -1496,55 +1927,64 @@ def is_prime(n: int) -> bool:
     return True
 
 
-async def play_minigame(interaction: discord.Interaction) -> None:
+async def play_minigame(interaction: discord.Interaction, belated: dict | None = None) -> None:
     assert isinstance(interaction.channel, GuildMessageable)
-    if interaction.channel.id not in config.belated_catchers:
-        await interaction.response.send_message("No active minigame in this channel.", ephemeral=True)
-        return
+    if belated is None:
+        if interaction.channel.id not in config.belated_catchers:
+            await interaction.response.send_message("No active minigame in this channel.", ephemeral=True)
+            return
+        belated = config.belated_catchers[interaction.channel.id]
+    assert belated is not None
 
-    belated = config.belated_catchers[interaction.channel.id]
     if interaction.user.id not in [c[0] for c in belated["late_catchers"]]:
         await interaction.response.send_message("You are not eligible to play this minigame.", ephemeral=True)
         return
 
-    belated["late_catchers"] = [c for c in belated["late_catchers"] if c[0] != interaction.user.id]
     cattype = belated["cattype"]
-    start = int(time.time())
-    end = start + 45
+    if cattype == "Real" and not belated.get("trivia_answer"):
+        await interaction.response.send_message("This minigame has expired.", ephemeral=True)
+        return
+
+    belated["late_catchers"] = [c for c in belated["late_catchers"] if c[0] != interaction.user.id]
 
     log_stats("minigame_start", {"cattype": cattype})
 
     modal = Modal(title="Bonus Cat Minigame")
+
+    assert interaction.message is not None
+    # ensure minigame is the same for all participants
+    mrandom = random.Random(interaction.message.id)
+
     match cattype:
         case "Fine":
-            random_text = random.choice(data.sentences) + "\n" + random.choice(data.sentences)
-            picked = random.choice(list({i for i in random_text.upper() if i.isalpha()}))
+            random_text = mrandom.choice(data.sentences) + "\n" + mrandom.choice(data.sentences)
+            picked = mrandom.choice(list({i for i in random_text.upper() if i.isalpha()}))
             answer = random_text.upper().count(picked)
             modal.add_item(TextDisplay(f"## Count the amount of {picked}'s in this text\n\n{random_text}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=2))
         case "Nice":
-            random_numbers = [random.randint(-100, 100) for _ in range(5)]
+            random_numbers = [mrandom.randint(-100, 100) for _ in range(5)]
             answer = " ".join(map(str, sorted(random_numbers)))
             modal.add_item(TextDisplay(f"## Sort the numbers in ascending order\n\n{', '.join(map(str, random_numbers))}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=100))
         case "Good":
-            random_text = random.choice(data.sentences)
+            random_text = mrandom.choice(data.sentences)
             answer = 0
             for vowel in "AEIOU":
                 answer += random_text.lower().count(vowel.lower())
             modal.add_item(TextDisplay(f"## Count the amount of vowels (AEIOU, no Y) in the sentence below\n\n{random_text}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=2))
         case "Rare":
-            base = random.randint(200, 900)
+            base = mrandom.randint(200, 900)
             num_range = [base + (i * 100) for i in range(-2, 2)]
-            random.shuffle(num_range)
+            mrandom.shuffle(num_range)
             items = {
                 num_range[0]: str(num_range[0]),
                 num_range[1]: str(num_range[1] // 2) + " * 2",
                 num_range[2]: str(num_range[2] * 3) + "/3",
                 num_range[3]: str(num_range[3] - 111) + " + 111",
             }
-            items = dict(random.sample(list(items.items()), len(items)))
+            items = dict(mrandom.sample(list(items.items()), len(items)))
             options = [discord.RadioGroupOption(label=value, value=str(key)) for key, value in items.items()]
             modal.add_item(discord.ui.Label(text="Choose the biggest number", component=discord.ui.RadioGroup(options=options, id=67)))
             answer = max(items.keys())
@@ -1552,23 +1992,24 @@ async def play_minigame(interaction: discord.Interaction) -> None:
             colors = ["red", "yellow", "blue", "green"]
             options = [discord.RadioGroupOption(label=color) for color in colors]
             modal.add_item(discord.ui.Label(text="Three options are safe, and one is a fail", component=discord.ui.RadioGroup(options=options, id=67)))
+            # intentionally don't use mrandom
             answer = random.choice(colors)
         case "Gremlin":
-            expr = str(random.randint(1, 15)) + " + " + str(random.randint(1, 15)) + " * " + str(random.randint(2, 10))
+            expr = str(mrandom.randint(1, 15)) + " + " + str(mrandom.randint(1, 15)) + " * " + str(mrandom.randint(2, 10))
             modal.add_item(
                 discord.ui.Label(text=f"What's the result of {expr}?", component=discord.ui.TextInput(placeholder="Answer", id=67, min_length=1, max_length=3))
             )
             answer = eval(expr)
         case "Epic":
-            random_text = random.choice(data.sentences)
+            random_text = mrandom.choice(data.sentences)
             answer = random_text.upper()
             modal.add_item(TextDisplay(f"## Retype this text in UPPERCASE\n\n{random_text}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=100))
         case "Sus":
-            random_text = random.choice(data.sentences)
+            random_text = mrandom.choice(data.sentences)
             random_letter = ""
             while not random_letter.isalpha():
-                random_letter = random.choice(random_text).upper()
+                random_letter = mrandom.choice(random_text).upper()
             answer = random_text.replace(random_letter, "").replace(random_letter.lower(), "")
             modal.add_item(
                 TextDisplay(
@@ -1577,82 +2018,81 @@ async def play_minigame(interaction: discord.Interaction) -> None:
             )
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=100))
         case "Brave":
-            asc_digits = sorted(random.sample(range(1, 10), 6))
+            asc_digits = sorted(mrandom.sample(range(1, 10), 6))
             answer = "".join(map(str, asc_digits))
             option_texts = [answer]
             while len(option_texts) < 25:
-                candidate_digits = [random.randint(1, 9) for _ in range(6)]
+                candidate_digits = [mrandom.randint(1, 9) for _ in range(6)]
                 candidate = "".join(map(str, candidate_digits))
                 if candidate in option_texts:
                     continue
                 if all(candidate_digits[i] < candidate_digits[i + 1] for i in range(5)):
                     continue
                 option_texts.append(candidate)
-            random.shuffle(option_texts)
+            mrandom.shuffle(option_texts)
             options = [discord.SelectOption(label=text, value=text) for text in option_texts]
             modal.add_item(discord.ui.Label(text="Find the number whose digits only ascend", component=discord.ui.Select(options=options, id=67)))
         case "Rickroll":
-            answer = random.choice(rickroll_list) + ". " + random.choice(rickroll_list)
+            answer = mrandom.choice(rickroll_list) + ". " + mrandom.choice(rickroll_list)
             modal.add_item(TextDisplay(f"## Retype this text\n\n{answer}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=200))
         case "Reverse":
-            line = random.choice(data.sentences)
+            line = mrandom.choice(data.sentences)
             split_line = line.split()
             split_line.reverse()
             answer = " ".join(split_line)
             modal.add_item(TextDisplay(f"## Reverse the word order of this text\n\n{line}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=100))
         case "Superior":
-            number = random.randint(10_000, 99_999)
+            number = mrandom.randint(10_000, 99_999)
             answer = sum(int(i) for i in str(number))
             modal.add_item(TextDisplay(f"## What is the sum of the digits of this number\n\n{number}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=2))
         case "Trash":
-            inputs = ['TRO', 'JET', 'STR', 'ADJ', 'CRA', 'ISE', 'TIC', 'INT', 'MIN', 'SCA', 'INC', 'VER', 'RED', 'TRA', 'MEN', 'KIL', 'ZAP', 'LUB', 'STA', 'REF', 'LIT', 'IST', 'MIS', 'ANG', 'REV', 'LAT', 'DIS', 'BLA', 'SYR', 'DIG', 'CAT', 'INE', 'LIN', 'RAF', 'PER', 'SAV', 'ROA', 'SCH', 'LOV', 'SOF', 'CON', 'HUN', 'LAG', 'COM', 'ICA', 'INS', 'RIS', 'GAG', 'INO', 'LOW', 'RAT', 'WOR', 'BRE', 'LOG', 'ORI', 'HAN', 'ATT', 'TIN', 'DRA', 'UNP', 'PUR', 'PAL', 'MIL', 'FOR', 'GRA', 'ATE', 'PAT', 'BER', 'BET', 'WEA', 'IOD', 'RES', 'TRI', 'BRO', 'RAN', 'PRO', 'WHI', 'FLA', 'ELL', 'ENT', 'INK', 'ABS', 'CLA', 'CAL', 'OVE', 'IMI', 'ILL', 'COK', 'SHI', 'SAT', 'CRO', 'DEP', 'STI', 'MAT', 'SIN', 'IDE', 'SPL']  # fmt: skip
-            answer = random.choice(inputs)
+            answer = mrandom.choice(data.bomb_party_prompts)
             modal.add_item(
                 discord.ui.Label(
                     text=f"Type a 6+ letter word containing {answer}", component=discord.ui.TextInput(placeholder="Answer", id=67, min_length=6, max_length=50)
                 )
             )
         case "Legendary":
-            raw_words = random.choice(data.sentences).split()
+            raw_words = mrandom.choice(data.sentences).split()
             words = [re.sub(r"[^a-zA-Z]", "", w) for w in raw_words]
             words = [w for w in words if w][:4]
             shuffled = words.copy()
-            random.shuffle(shuffled)
+            mrandom.shuffle(shuffled)
             answer = " ".join(sorted(words, key=str.lower))
             modal.add_item(TextDisplay(f"## Put these words in alphabetical order\n\n{' '.join(shuffled)}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=100))
         case "Mythic":
-            answer = random.randint(15, 89)
+            answer = mrandom.randint(15, 89)
             modal.add_item(TextDisplay(f"## What's the value of this roman numeral?\n\n{to_roman_numeral(answer)}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=3))
         case "8bit":
             powers = {"³": 2**3, "⁴": 2**4, "⁵": 2**5, "⁶": 2**6}
-            power = random.choice(list(powers.keys()))
+            power = mrandom.choice(list(powers.keys()))
             answer = powers[power]
             modal.add_item(discord.ui.Label(text=f"What's 2{power}?", component=discord.ui.TextInput(placeholder="Answer", id=67, min_length=1, max_length=3)))
         case "Corrupt":
-            bin_string = "".join(random.choice(["0", "1"]) for _ in range(50))
-            to_count = random.choice(["0", "1"])
+            bin_string = "".join(mrandom.choice(["0", "1"]) for _ in range(50))
+            to_count = mrandom.choice(["0", "1"])
             answer = bin_string.count(to_count)
             modal.add_item(TextDisplay(f"## How many {to_count}s are in this binary number?\n\n{bin_string}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=2))
         case "Professor":
-            answer = random.choice(cattypes)
+            answer = mrandom.choice(cattypes)
             show = list(answer)
-            random.shuffle(show)
+            mrandom.shuffle(show)
             show = "".join(show).upper()
             modal.add_item(TextDisplay(f"## Decode this cat type\n\n{show}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=20))
         case "Divine":
             letter_mappings = dict(data.letter_mapping)
             letter_mappings.update({v: k for k, v in letter_mappings.items()})  # reverse mappings
-            sentence = random.choice(data.sentences).upper()
-            answer = random.randint(2, 5)
+            sentence = mrandom.choice(data.sentences).upper()
+            answer = mrandom.randint(2, 5)
             valid_indices = [i for i, c in enumerate(sentence) if c in letter_mappings]
-            random.shuffle(valid_indices)
+            mrandom.shuffle(valid_indices)
             swap_indices = valid_indices[:answer]
             changed = list(sentence)
             for idx in swap_indices:
@@ -1661,24 +2101,10 @@ async def play_minigame(interaction: discord.Interaction) -> None:
             modal.add_item(TextDisplay(f"## How many letters are different between the sentences?\n\n{sentence}\n\n{changed}"))
             modal.add_item(discord.ui.TextInput(label="Answer", id=67, min_length=1, max_length=2))
         case "Real":
-            try:
-                async with (
-                    aiohttp.ClientSession() as session,
-                    session.get(
-                        "https://the-trivia-api.com/v2/questions?limit=1&difficulties=easy",
-                        headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"},
-                    ) as response,
-                ):
-                    stuff = await response.json()
-                    question = stuff[0]
-                    question_text = question["question"]["text"]
-                    correct_answer = question["correctAnswer"]
-                    answers = question["incorrectAnswers"] + [correct_answer]
-            except Exception:
-                question_text = "Are cats awesome?"
-                answers = ["Yes", "No", "Meh", "IDK"]
-                correct_answer = "Yes"
-            random.shuffle(answers)
+            question_text = belated["trivia_answer"]["question_text"]
+            correct_answer = belated["trivia_answer"]["correct_answer"]
+            answers = belated["trivia_answer"]["answers"]
+
             options = []
             answer = correct_answer
             for answer_value in answers:
@@ -1686,7 +2112,7 @@ async def play_minigame(interaction: discord.Interaction) -> None:
             modal.add_item(TextDisplay(f"## {question_text}"))
             modal.add_item(discord.ui.Label(text="Answer", component=discord.ui.RadioGroup(options=options, id=67)))
         case "Ultimate":
-            number = random.randint(10, 150)
+            number = mrandom.randint(10, 150)
             answer = "Yes" if is_prime(number) else "No"
             options = [discord.RadioGroupOption(label="Yes", value="Yes"), discord.RadioGroupOption(label="No", value="No")]
             modal.add_item(discord.ui.Label(text=f"Is {number} a prime number?", component=discord.ui.RadioGroup(options=options, id=67)))
@@ -1698,11 +2124,15 @@ async def play_minigame(interaction: discord.Interaction) -> None:
                     component=discord.ui.TextInput(placeholder="meow mrrrp miau nyaa~ :3", min_length=69, max_length=2000, style=discord.TextStyle.long, id=67),
                 )
             )
-    modal.add_item(TextDisplay(f"-# Time's up <t:{end}:R>\n-# If you don't see the question, update your Discord app."))
+    start = time.time()
+    end = int(start) + 45
+    modal.add_item(TextDisplay(f"-# Time's up <t:{end}:R>"))
 
     async def check_minigame(interaction: discord.Interaction) -> None:
-        nonlocal answer
-        if time.time() > end:
+        nonlocal answer, start
+
+        submitted_time = time.time()
+        if submitted_time > end:
             await interaction.response.send_message("❌ You weren't fast enough!", ephemeral=True)
             log_stats("minigame_timeout")
             return
@@ -1722,31 +2152,31 @@ async def play_minigame(interaction: discord.Interaction) -> None:
         answer_clean = clean_answer_input(answer_raw)  # user answer
         answer = clean_answer_input(str(answer))  # correct answer
 
+        correct = False
         match cattype:
             case "Trash" if answer in answer_clean.upper():
                 try:
-                    async with (
-                        aiohttp.ClientSession() as session,
-                        session.get(
-                            f"https://api.wordnik.com/v4/word.json/{answer_clean.lower()}/definitions?api_key={config.WORDNIK_API_KEY}&useCanonical=true&includeTags=false&includeRelated=false&limit=1",
-                            headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"},
-                        ) as response,
-                    ):
-                        response_text = await response.text()
-                        correct = "from" in response_text
+                    async with aiohttp.ClientSession() as session:
+                        for attempt in [answer_clean.lower(), answer_clean.upper(), answer_clean.capitalize()]:
+                            async with session.get(
+                                f"https://api.wordnik.com/v4/word.json/{attempt}/definitions?api_key={config.WORDNIK_API_KEY}&useCanonical=true&includeTags=false&includeRelated=false&limit=1",
+                                headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"},
+                            ) as response:
+                                response_text = await response.text()
+                                correct = "from" in response_text
+                                if correct:
+                                    break
                 except Exception:
                     # assume word is valid
                     correct = True
             case "Trash":
                 correct = False
-            case "Divine":
-                correct = answer_clean.upper() in answer
             case "eGirl":
                 # need atleast 10 signals
                 signals = 0
                 answer_clean = answer_raw.lower()
                 for word in ["meow", "purr", "nya", "miau", "mrrp", "www", "ppp", "uuu", "333", ":3", "~"]:
-                    signals += answer_raw.count(word)
+                    signals += answer_clean.count(word)
                 correct = signals >= 10
                 answer = "10+ meow signals"
                 answer_clean = f"{signals} meow signals"
@@ -1765,9 +2195,10 @@ async def play_minigame(interaction: discord.Interaction) -> None:
             profile[f"cat_{cattype}"] += 3
             await profile.save()
             icon = get_aura_emoji(cattype, profile.cat_auras)
-            await interaction.response.send_message(f"✅ {interaction.user.mention} got +3 {icon} {cattype} bonus cats.")
+            await interaction.response.send_message(f"✅ {interaction.user.mention} got +3 {icon} {cattype} bonus cats. ({submitted_time - start:.2f}s)")
             await progress(interaction, profile, "bonus")
             log_stats("minigame_success", {"cattype": cattype})
+            await achemb(interaction, "minigamer", "followup")
             if cattype == "Rare":
                 await achemb(interaction, "math_jumpscare", "followup")
         else:
@@ -1784,12 +2215,13 @@ async def belated_window_task(
     chance: float,
     catch_confirm: discord.Message | None,
     is_rain: bool = False,
+    entry: dict | None = None,
 ) -> None:
-    belated_pre = config.belated_catchers.get(msg.channel.id, {})
+    belated_pre = entry if entry is not None else config.belated_catchers.get(msg.channel.id, {})
     if full_event := belated_pre.get("full_event"):
         try:
             await asyncio.wait_for(full_event.wait(), timeout=window)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
     else:
         await asyncio.sleep(window)
@@ -1799,8 +2231,13 @@ async def belated_window_task(
         except Exception:
             pass
 
-    if not (belated := config.belated_catchers.get(msg.channel.id, {})):
+    belated = config.belated_catchers.get(msg.channel.id)
+    if entry is not None:
+        if belated is not entry:
+            return
+    elif not belated:
         return
+    assert isinstance(belated, dict)
     eligible_catchers = belated["late_catchers"].copy()
     catchers = eligible_catchers[1:]
 
@@ -1816,9 +2253,9 @@ async def belated_window_task(
         except Exception:
             return await msg.channel.send(text, **kwargs)
 
-    assert msg.guild is not None
-    profiles = [await Profile.get_or_create(user_id=catcher[0], guild_id=msg.guild.id) for catcher in catchers]
-    eligible_profiles = [await Profile.get_or_create(user_id=catcher[0], guild_id=msg.guild.id) for catcher in eligible_catchers]
+    guild_id = get_guild_id(msg)
+    profiles = [await Profile.get_or_create(user_id=catcher[0], guild_id=guild_id) for catcher in catchers]
+    eligible_profiles = [await Profile.get_or_create(user_id=catcher[0], guild_id=guild_id) for catcher in eligible_catchers]
 
     def late_overview() -> str:
         build_string = f"{get_emoji('pointlaugh')} Late {belated['cattype']} catchers:\n"
@@ -1852,14 +2289,59 @@ async def belated_window_task(
         log_stats("bonus_cat", {"rain": "false", "cattype": belated["cattype"]})
         view = View(timeout=10)
         button = Button(style=discord.ButtonStyle.green, label="Go!")
-        button.callback = play_minigame
         view.add_item(button)
+        pings = " ".join([f"<@{catcher[0]}>" for catcher in eligible_catchers])
+
+        if belated["cattype"] == "Real":
+            # pre-fetch the trivia question so it's consistent for all players
+            try:
+                async with (
+                    aiohttp.ClientSession() as session,
+                    session.get(
+                        "https://the-trivia-api.com/v2/questions?limit=1&difficulties=easy",
+                        headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"},
+                    ) as response,
+                ):
+                    stuff = await response.json()
+                    question = stuff[0]
+                    question_text = question["question"]["text"]
+                    correct_answer = question["correctAnswer"]
+                    answers = question["incorrectAnswers"] + [correct_answer]
+            except Exception:
+                question_text = "Are cats awesome?"
+                answers = ["Yes", "No", "Meh", "IDK"]
+                correct_answer = "Yes"
+
+            random.shuffle(answers)
+            if msg.channel.id not in config.cat_cought_rain:
+                config.cat_cought_rain[msg.channel.id] = {}
+
+            belated["trivia_answer"] = {"question_text": question_text, "correct_answer": correct_answer, "answers": answers}
+
+        minigame_entry = belated
+
+        async def play_this_minigame(interaction: discord.Interaction) -> None:
+            await play_minigame(interaction, minigame_entry)
+
+        button.callback = play_this_minigame
+
         h = await reply_or_send(
             catch_confirm,
-            f"🎁 **BONUS {icon} {belated['cattype'].upper()} CAT!**\nAnyone who cought this cat can play a minigame and potentially **get +3 more!**",
+            f"""🎁 **BONUS {icon} {belated["cattype"].upper()} CAT!**
+Anyone who cought this cat can play a minigame and potentially **get +3 more!**
+-# {pings}""",
             view=view,
+            allowed_mentions=discord.AllowedMentions(users=True),
         )
         await h.delete(delay=10)
+
+
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
+    # spawn message edits fail if you edit a message too quickly after sending it
+    # due to a race with image fetching on discord-side
+    if payload.message_id in temp_message_storage:
+        temp_message_storage.discard(payload.message_id)
+        await temp_message_queue[payload.message_id].put("ok")
 
 
 # this is all the code which is ran on every message sent
@@ -1874,7 +2356,7 @@ async def on_message(message: discord.Message) -> None:
         last_loop_time = time.time()
         bot.loop.create_task(background_loop())
 
-    if message.guild is None:
+    if isinstance(message.channel, discord.DMChannel):
         if message.author.bot:
             return
         try:
@@ -1897,7 +2379,7 @@ async def on_message(message: discord.Message) -> None:
             elif text == "lol_i_have_dmed_the_cat_bot_and_got_an_ach":
                 await message.reply('which part of "send in server" was unclear?')
             elif user.dms < 15:
-                await message.reply('good job! please send "lol_i_have_dmed_the_cat_bot_and_got_an_ach" in server to get your ach!')
+                await message.reply("good job on dming me! please send `lol_i_have_dmed_the_cat_bot_and_got_an_ach` back in your server to finish the ach!")
                 user.dms += 1
                 await user.save()
             else:
@@ -1909,7 +2391,8 @@ async def on_message(message: discord.Message) -> None:
     if not isinstance(message.channel, GuildMessageable):
         return
 
-    server = None
+    guild_id = get_guild_id(message)
+    server: Server | None = None
 
     # here are some automation hooks for giving out purchases and similiar
     if config.RAIN_CHANNEL_ID and message.channel.id == config.RAIN_CHANNEL_ID and text.lower().startswith("cat!rain"):
@@ -1930,7 +2413,12 @@ async def on_message(message: discord.Message) -> None:
         try:
             person = await fetch_dm_channel(user)
             await person.send(
-                f"**You have recieved {rain_duration} minutes of Cat Rain!** ☔\n\nThanks for your support!\nYou can start a rain with `/rain`. By buying you also get access to `/editprofile` and `/customcat` commands as well as a role in [our Discord server](<https://discord.gg/staring>)!\n\nEnjoy your goods!"
+                f"""**You have recieved {rain_duration} minutes of Cat Rain!** ☔
+
+Thanks for your support!
+You can start a rain with `/rain`. By buying you also get access to `/supporter` commands as well as a role in [our Discord server](<https://discord.gg/staring>)!
+
+Enjoy your goods!"""
             )
         except Exception:
             pass
@@ -1943,7 +2431,7 @@ async def on_message(message: discord.Message) -> None:
     react_count = 0
 
     # :staring_cat: reaction on some system messages
-    if reactions_ratelimit.get(message.guild.id, 0) < 30 and message.type in [
+    if reactions_ratelimit.get(guild_id, 0) < 30 and message.type in [
         discord.MessageType.channel_follow_add,
         discord.MessageType.recipient_remove,
         discord.MessageType.guild_discovery_disqualified,
@@ -1954,12 +2442,11 @@ async def on_message(message: discord.Message) -> None:
         discord.MessageType.guild_incident_report_false_alarm,
         discord.MessageType.purchase_notification,
     ]:
-        if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
-        if server.do_reactions and await check_channel_setupped(server, message.channel):
+        server = await Server.get_or_create(server_id=guild_id)
+        if await check_channel_setupped(server, message.channel):
             await message.add_reaction(get_emoji("staring_cat"))
         react_count += 1
-        reactions_ratelimit[message.guild.id] = reactions_ratelimit.get(message.guild.id, 0) + 1
+        reactions_ratelimit[guild_id] = reactions_ratelimit.get(guild_id, 0) + 1
         log_stats("reaction", {"reaction": "staring_cat"})
         return
     elif message.type not in [discord.MessageType.default, discord.MessageType.reply]:
@@ -1978,13 +2465,12 @@ async def on_message(message: discord.Message) -> None:
         vow_perc = total_vow / len(text)
         if (vow_perc >= 0.82) or total_illegal >= 2:
             try:
-                if reactions_ratelimit.get(message.guild.id, 0) < 30:
-                    if not server:
-                        server = await Server.get_or_create(server_id=message.guild.id)
-                    if server.do_reactions and await check_channel_setupped(server, message.channel):
+                if reactions_ratelimit.get(guild_id, 0) < 30:
+                    server = await Server.get_or_create(server_id=guild_id)
+                    if await check_channel_setupped(server, message.channel):
                         await message.add_reaction(get_emoji("staring_cat"))
                     react_count += 1
-                    reactions_ratelimit[message.guild.id] = reactions_ratelimit.get(message.guild.id, 0) + 1
+                    reactions_ratelimit[guild_id] = reactions_ratelimit.get(guild_id, 0) + 1
                     log_stats("reaction", {"reaction": "staring_cat"})
             except Exception:
                 pass
@@ -2003,22 +2489,26 @@ async def on_message(message: discord.Message) -> None:
         await achemb(message, "who_ping", "reply")
 
     for reaction_prompt, reaction_name in data.reactions.items():
-        if reaction_prompt in text.lower() and reactions_ratelimit.get(message.guild.id, 0) < 30:
+        if reaction_prompt in text.lower() and reactions_ratelimit.get(guild_id, 0) < 30:
             try:
                 if not server:
-                    server = await Server.get_or_create(server_id=message.guild.id)
-                if server.do_reactions and await check_channel_setupped(server, message.channel):
+                    server = await Server.get_or_create(server_id=guild_id)
+                if await check_channel_setupped(server, message.channel):
                     await message.add_reaction(get_emoji(reaction_name))
                 react_count += 1
-                reactions_ratelimit[message.guild.id] = reactions_ratelimit.get(message.guild.id, 0) + 1
+                reactions_ratelimit[guild_id] = reactions_ratelimit.get(guild_id, 0) + 1
                 log_stats("reaction", {"reaction": reaction_name})
             except Exception:
                 pass
 
-    for response_prompt, response_reply in data.responses.items():
+    responses = {
+        "cellua good": generate_ip(),
+        "https://tenor.com/view/this-cat-i-have-hired-this-cat-to-stare-at-you-hired-cat-cat-stare-gif-26392360": "https://tenor.com/view/cat-staring-cat-gif-16983064494644320763",
+    }
+    for response_prompt, response_reply in responses.items():
         if response_prompt in text.lower():
             if not server:
-                server = await Server.get_or_create(server_id=message.guild.id)
+                server = await Server.get_or_create(server_id=guild_id)
             if server.do_responses and await check_channel_setupped(server, message.channel):
                 try:
                     await message.reply(response_reply)
@@ -2027,13 +2517,13 @@ async def on_message(message: discord.Message) -> None:
                 log_stats("response", {"type": response_reply})
 
     try:
-        if message.author in message.mentions and message.type != discord.MessageType.poll_result and reactions_ratelimit.get(message.guild.id, 0) < 30:
+        if message.author in message.mentions and message.type != discord.MessageType.poll_result and reactions_ratelimit.get(guild_id, 0) < 30:
             if not server:
-                server = await Server.get_or_create(server_id=message.guild.id)
-            if server.do_reactions and await check_channel_setupped(server, message.channel):
+                server = await Server.get_or_create(server_id=guild_id)
+            if await check_channel_setupped(server, message.channel):
                 await message.add_reaction(get_emoji("staring_cat"))
             react_count += 1
-            reactions_ratelimit[message.guild.id] = reactions_ratelimit.get(message.guild.id, 0) + 1
+            reactions_ratelimit[guild_id] = reactions_ratelimit.get(guild_id, 0) + 1
             log_stats("reaction", {"reaction": "staring_cat"})
     except Exception:
         pass
@@ -2046,7 +2536,7 @@ async def on_message(message: discord.Message) -> None:
 
     if text.lower() in ["testing testing 1 2 3", "cat!ach"]:
         if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
+            server = await Server.get_or_create(server_id=guild_id)
         if server.do_responses and await check_channel_setupped(server, message.channel):
             try:
                 await message.reply("test success")
@@ -2057,11 +2547,11 @@ async def on_message(message: discord.Message) -> None:
         await achemb(message, "test_ach", "reply")
 
     if text.lower() == "please do not the cat":
-        user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.author.id)
+        user = await Profile.get_or_create(guild_id=guild_id, user_id=message.author.id)
         user.cat_Fine -= 1
         await user.save()
         if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
+            server = await Server.get_or_create(server_id=guild_id)
         if server.do_responses and await check_channel_setupped(server, message.channel):
             try:
                 personname = message.author.name.replace("_", "\\_")
@@ -2073,9 +2563,9 @@ async def on_message(message: discord.Message) -> None:
 
     if text.lower() == "please do the cat":
         if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
+            server = await Server.get_or_create(server_id=guild_id)
         if server.do_responses and await check_channel_setupped(server, message.channel):
-            thing = discord.File("assets/images/socialcredit.jpg", filename="socialcredit.jpg")
+            thing = discord.File("assets/images/socialcredit.png")
             try:
                 await message.reply(file=thing)
             except Exception:
@@ -2083,34 +2573,36 @@ async def on_message(message: discord.Message) -> None:
             log_stats("response", {"type": "please do the cat"})
         await achemb(message, "pleasedothecat", "reply")
 
-    if text.lower() == "car":
+    if text.lower() == "car" and not await is_rain_active(message.channel.id):
         if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
+            server = await Server.get_or_create(server_id=guild_id)
         if server.do_responses and await check_channel_setupped(server, message.channel):
-            file = discord.File("assets/images/car.png", filename="car.png")
-            embed = discord.Embed(title="car!", color=Colors.brown).set_image(url="attachment://car.png")
+            view = LayoutView(timeout=1)
+            file = f"{config.GIT_REPO_LINK}/assets/images/car.png"
+            view.add_item(Container("## car!", discord.ui.MediaGallery(discord.MediaGalleryItem(file))))
             try:
-                await message.reply(file=file, embed=embed)
+                await message.reply(view=view)
             except Exception:
                 pass
             log_stats("response", {"type": "car"})
         await achemb(message, "car", "reply")
 
-    if text.lower() == "cart":
+    if text.lower() == "cart" and not await is_rain_active(message.channel.id):
         if not server:
-            server = await Server.get_or_create(server_id=message.guild.id)
+            server = await Server.get_or_create(server_id=guild_id)
         if server.do_responses and await check_channel_setupped(server, message.channel):
-            file = discord.File("assets/images/cart.png", filename="cart.png")
-            embed = discord.Embed(title="cart!", color=Colors.brown).set_image(url="attachment://cart.png")
+            view = LayoutView(timeout=1)
+            file = f"{config.GIT_REPO_LINK}/assets/images/cart.png"
+            view.add_item(Container("## cart!", discord.ui.MediaGallery(discord.MediaGalleryItem(file))))
             try:
-                await message.reply(file=file, embed=embed)
+                await message.reply(view=view)
             except Exception:
                 pass
             log_stats("response", {"type": "cart"})
 
     try:
         if (
-            ("sus" in text.lower() or "amog" in text.lower() or "among" in text.lower() or "impost" in text.lower() or "report" in text.lower())
+            any(word in text.lower() for word in ["sus", "amog", "among", "impost", "report"])
             and (channel := await Channel.get_or_none(channel_id=message.channel.id))
             and channel.cattype == "Sus"
         ):
@@ -2121,15 +2613,15 @@ async def on_message(message: discord.Message) -> None:
     # this is run whether someone says "cat" (very complex)
     if text.lower() == "cat":
         user, channel, server = await asyncio.gather(
-            Profile.get_or_create(guild_id=message.guild.id, user_id=message.author.id),
+            Profile.get_or_create(guild_id=guild_id, user_id=message.author.id),
             Channel.get_or_none(channel_id=message.channel.id),
-            Server.get_or_create(server_id=message.guild.id),
+            Server.get_or_create(server_id=guild_id),
         )
         if not server.name_style_set:
             try:
                 # set the bot display name style
                 await bot.http.request(
-                    discord.http.Route("PATCH", f"/guilds/{message.guild.id}/members/@me"),
+                    discord.http.Route("PATCH", f"/guilds/{guild_id}/members/@me"),
                     json={"display_name_font_id": 3, "display_name_effect_id": 5, "display_name_colors": [16738816]},
                 )
                 server.name_style_set = True
@@ -2146,14 +2638,7 @@ async def on_message(message: discord.Message) -> None:
             or (server.anti_double_catch and user.last_catch_channel != message.channel.id and user.last_catch + 300 > time.time())
         ):
             # laugh at this user
-            # (except if rain is active, we dont have perms or channel isnt setupped, or we laughed way too much already)
-            if channel and channel.cat_rains == 0 and pointlaugh_ratelimit.get(message.channel.id, 0) < 10:
-                try:
-                    if server.do_reactions and await check_channel_setupped(server, message.channel):
-                        await message.add_reaction(get_emoji("pointlaugh"))
-                    pointlaugh_ratelimit[message.channel.id] = pointlaugh_ratelimit.get(message.channel.id, 0) + 1
-                except Exception:
-                    pass
+            do_laugh = channel and channel.cat_rains == 0 and pointlaugh_ratelimit.get(message.channel.id, 0) < 10
 
             # belated catching
             if message.channel.id in config.belated_catchers:
@@ -2177,9 +2662,10 @@ async def on_message(message: discord.Message) -> None:
                         and belated.get("timestamp", 0) + catch_window > current_time
                         and not (server.anti_double_catch and user.last_catch_channel != message.channel.id and user.last_catch + 300 > time.time())
                     ):
+                        do_laugh = False
                         user[f"cat_{channel.cattype}"] += 1
                         user.total_catches += 1
-                        user.last_catch = time.time()
+                        user.last_catch = int(time.time())
                         user.last_catch_channel = message.channel.id
                         icon = get_emoji(channel.cattype.lower() + "cat")
                         new_count = user[f"cat_{channel.cattype}"]
@@ -2197,12 +2683,16 @@ async def on_message(message: discord.Message) -> None:
                         await user.save()
                     if user.catnip_active >= time.time() or user.hibernation:
                         await bounty(message, user, channel.cattype)
-                    total_count, user_count = await asyncio.gather(
-                        Prism.count("guild_id = $1", message.guild.id),
-                        Prism.count("guild_id = $1 AND user_id = $2", message.guild.id, message.author.id),
+                    prism_counts = await _get_pool().fetchrow(
+                        'SELECT count(*) AS total, count(*) FILTER (WHERE user_id = $2) AS mine FROM "prism" WHERE guild_id = $1;',
+                        guild_id,
+                        message.author.id,
                     )
+                    total_count = prism_counts["total"]
+                    user_count = prism_counts["mine"]
                     prism_boost = 0.06 * math.log(2 * total_count + 1) + 0.05 * math.log(2 * user_count + 1)
                     time_proxy = belated.get("time", 10) + current_time - belated.get("timestamp", 0)
+                    await refresh_quests(user)
                     quests = await build_catch_quests(user, channel.cattype, time_proxy, prism_boost > random.random())
                     await multi_progress(message, user, quests, True)
                     vote_time_user = await User.get_or_create(user_id=message.author.id)
@@ -2223,6 +2713,13 @@ async def on_message(message: discord.Message) -> None:
                             await message.channel.send(f"{message.author.mention} {text}", allowed_mentions=discord.AllowedMentions(users=True))
                         vote_time_user.tutorial_state = 3
                         await vote_time_user.save()
+
+            try:
+                if do_laugh and await check_channel_setupped(server, message.channel):
+                    await message.add_reaction(get_emoji("pointlaugh"))
+                    pointlaugh_ratelimit[message.channel.id] = pointlaugh_ratelimit.get(message.channel.id, 0) + 1
+            except Exception:
+                pass
         else:
             pls_remove_me_later_k_thanks = channel.cat
             temp_catches_storage.add(channel.cat)
@@ -2237,9 +2734,20 @@ async def on_message(message: discord.Message) -> None:
                     decided_time = random.uniform(1, 2)
                     channel.rain_should_end = int(time.time() + decided_time)
 
+            belated_entry = {
+                "time": 0,
+                "users": [message.author.id],
+                "timestamp": message.created_at.timestamp(),
+                "cattype": channel.cattype,
+                "is_rain": cat_rain_end or channel.cat_rains > 0,
+                "late_catchers": [(message.author.id, None)],
+                "full_event": asyncio.Event(),
+            }
+            config.belated_catchers[message.channel.id] = belated_entry
+
             if channel.yet_to_spawn < time.time():
                 # if there isnt already a scheduled spawn
-                channel.yet_to_spawn = time.time() + decided_time + 10
+                channel.yet_to_spawn = int(time.time() + decided_time + 10)
             else:
                 channel.yet_to_spawn = 0
                 decided_time = 0
@@ -2247,7 +2755,7 @@ async def on_message(message: discord.Message) -> None:
 
             try:
                 current_time = message.created_at.timestamp()
-                channel.lastcatches = current_time
+                channel.lastcatches = int(current_time)
                 cat_temp = channel.cat
                 channel.cat = 0
                 le_emoji = None
@@ -2259,6 +2767,11 @@ async def on_message(message: discord.Message) -> None:
                         var = await message.channel.fetch_message(cat_temp)
                         catchtime = var.created_at
                         catchcontents = var.content
+                        if not catchcontents:
+                            for component in var.components:
+                                if isinstance(component, discord.TextDisplay):
+                                    catchcontents = component.content
+                                    break
 
                         partial_type = None
                         for v in allowedemojis:
@@ -2280,6 +2793,7 @@ async def on_message(message: discord.Message) -> None:
                                     break
                         assert le_emoji is not None
                 except Exception:
+                    config.belated_catchers.pop(message.channel.id, None)
                     try:
                         await message.channel.send(f"oopsie poopsie i cant access the original message but {message.author.mention} *did* catch a cat rn")
                     except Exception:
@@ -2289,9 +2803,14 @@ async def on_message(message: discord.Message) -> None:
                 send_target = message.channel
                 precatch_reads = asyncio.gather(
                     _get_pool().fetchval("SELECT sum_blessing_minutes FROM user_sums_mv;"),
-                    Prism.count("guild_id = $1", message.guild.id),
-                    Prism.count("guild_id = $1 AND user_id = $2", message.guild.id, message.author.id),
+                    _get_pool().fetchrow(
+                        'SELECT count(*) AS total, count(*) FILTER (WHERE user_id = $2) AS mine FROM "prism" WHERE guild_id = $1;',
+                        guild_id,
+                        message.author.id,
+                    ),
                     User.get_or_create(user_id=message.author.id),
+                    Prism.collect("guild_id = $1 AND user_id = $2 ORDER BY random() LIMIT 1", guild_id, message.author.id),
+                    Prism.collect("guild_id = $1 ORDER BY random() LIMIT 1", guild_id),
                 )
                 try:
                     # some math to make time look cool
@@ -2327,6 +2846,7 @@ async def on_message(message: discord.Message) -> None:
                     do_time = False
                     caught_time = "undefined amounts of time "
                     time_caught = 0
+                belated_entry["time"] = time_caught
 
                 if channel.cat_rains > 0 or cat_rain_end:
                     do_time = False
@@ -2342,6 +2862,7 @@ async def on_message(message: discord.Message) -> None:
                 double_boost_chance = 0
                 rain_chance = 0
                 purr_all_triple = False
+                purr_all_hit = False
                 packs = []
                 double_boost = False
                 double_first = 0
@@ -2354,7 +2875,7 @@ async def on_message(message: discord.Message) -> None:
                     if user.catnip_active < time.time():
                         if user.catnip_active != 1:
                             user.catnip_active = 1
-                            suffix_string += f"\n{get_emoji('catnip_disabled')} Your catnip expired! Run /catnip to get more."
+                            suffix_string += f"\n{get_emoji('catnip_disabled')} Your catnip expired! Run {get_command_mention('catnip')} to get more."
                         perks = []
                     else:
                         perks = user.perks
@@ -2398,9 +2919,13 @@ async def on_message(message: discord.Message) -> None:
                     for i in packs:
                         chance = random.random() * 100
                         if chance <= i[1]:
-                            packs_gained.append(data.pack_data[i[0]]["name"])
-                            user[f"pack_{data.pack_data[i[0]]['name'].lower()}"] += 1
-                            suffix_string += f"\n{get_emoji(data.pack_data[i[0]]['name'].lower() + 'pack')} You got a {data.pack_data[i[0]]['name']} pack! You now have {user[f'pack_{data.pack_data[i[0]]['name'].lower()}']:,} packs of this type!"
+                            pack_name = data.pack_data[i[0]]["name"]
+                            packs_gained.append(pack_name)
+                            user[f"pack_{pack_name.lower()}"] += 1
+                            suffix_string += (
+                                f"\n{get_emoji(pack_name.lower() + 'pack')} You got a {pack_name} pack! "
+                                f"You now have {user[f'pack_{pack_name.lower()}']:,} packs of this type!"
+                            )
 
                     chance = random.random() * 100
                     if chance <= double_boost_chance:
@@ -2420,7 +2945,8 @@ async def on_message(message: discord.Message) -> None:
                     if time_caught > 0 and time_caught == int(time_caught):
                         user.perfection_count += 1
                         if purr_all_triple:
-                            triple_chance = 100
+                            purr_all_hit = True
+                            triple_chance = 0
                             double_chance = 0
                             single_chance = 0
                             none_chance = 0
@@ -2428,7 +2954,8 @@ async def on_message(message: discord.Message) -> None:
                     if "undefined" not in caught_time and time_caught > 0:
                         raw_digits = "".join(char for char in caught_time[:-1] if char.isdigit())
                         if len(set(raw_digits)) == 1 and purr_all_triple:
-                            triple_chance = 100
+                            purr_all_hit = True
+                            triple_chance = 0
                             double_chance = 0
                             single_chance = 0
                             none_chance = 0
@@ -2438,27 +2965,29 @@ async def on_message(message: discord.Message) -> None:
                         double_chance = 100 - triple_chance - none_chance
                     if double_chance < 0:
                         double_chance = 0
-                        if 100 - triple_chance < 25:
-                            none_chance = 25
-                            triple_chance = 75
+                        none_chance = 33
+                        triple_chance = 67
                     none_chance = max(none_chance, 0)
                     if bonus_chance_increase > 0:
-                        bonus_chance_increase = min(2, bonus_chance_increase * 0.01 + 1)
-                        bonus_chance *= bonus_chance_increase
+                        bonus_chance *= 1 + (bonus_chance_increase * 0.01)
 
-                    if random.random() * 100 < rain_chance and channel.cat_rains == 0 and server.do_rain:
+                    if random.random() * 100 < rain_chance and server.do_rain and channel.cat_rains == 0:
+                        channel.cat_rains += 10
                         force_rain_summary = config.cat_cought_rain.get(channel.channel_id, {}).copy()
-                        channel.cat_rains = 10
                         decided_time = random.uniform(1, 2)
                         channel.rain_should_end = int(time.time() + decided_time)
                         channel.yet_to_spawn = 0
+                        suffix_string += f"\n☔{get_emoji('catnip')} Catnip started a short rain! 10 cats will spawn."
                         config.cat_cought_rain[channel.channel_id] = {}
                         config.rain_starter[channel.channel_id] = message.author.id
                         bot.loop.create_task(rain_recovery_loop(channel))
-                        suffix_string += "\n☔ Catnip started a short rain! 10 cats will spawn."
 
                     chance = random.random() * 100
-                    if chance <= triple_chance:
+                    if purr_all_hit:
+                        silly_amount *= 4
+                        suffix_string += f"\n{get_emoji('catnip')}{get_emoji('catnip')} catnip worked! your cat was QUADRUPLED by catnip!1!!1!"
+                        user.catnip_activations += 3
+                    elif chance <= triple_chance:
                         silly_amount *= 3
                         suffix_string += f"\n{get_emoji('catnip')}{get_emoji('catnip')} catnip worked! your cat was TRIPLED by catnip!1!!1!"
                         user.catnip_activations += 2
@@ -2472,7 +3001,9 @@ async def on_message(message: discord.Message) -> None:
                         silly_amount *= 0
                         suffix_string += "\n🚫 catnip failed! your cat was uncought. tragic."
 
-                blessing_minutes, total_count, user_count, vote_time_user = await precatch_reads
+                blessing_minutes, prism_counts, vote_time_user, user_prisms, total_prisms = await precatch_reads
+                total_count = prism_counts["total"]
+                user_count = prism_counts["mine"]
 
                 # blessings
                 bless_chance = blessing_minutes * 0.0001 * 0.01
@@ -2505,10 +3036,11 @@ async def on_message(message: discord.Message) -> None:
                 # aura farming
                 if random.random() < CAT_VALUES[channel.cattype] / 100000:
                     type_idx = cattypes.index(channel.cattype)
-                    new_auras = user.cat_auras.copy()
-                    new_auras[type_idx] = "r"
-                    user.cat_auras = new_auras
-                    suffix_string += f"\n{get_emoji(f'{channel.cattype.lower()}cat_r')} Rainbow aura for {channel.cattype} cat unlocked!!!"
+                    if user.cat_auras[type_idx] != "r":
+                        new_auras = user.cat_auras.copy()
+                        new_auras[type_idx] = "r"
+                        user.cat_auras = new_auras
+                        suffix_string += f"\n{get_emoji(f'{channel.cattype.lower()}cat_r')} Rainbow aura for {channel.cattype} cat unlocked!!!"
 
                 # calculate prism boost
                 global_boost = 0.06 * math.log(2 * total_count + 1)
@@ -2519,11 +3051,9 @@ async def on_message(message: discord.Message) -> None:
                     # determine whodunnit
                     if random.uniform(0, user_boost) > global_boost:
                         # boost from our own prism
-                        user_prisms = await Prism.collect("guild_id = $1 AND user_id = $2 ORDER BY random() LIMIT 1", message.guild.id, message.author.id)
-                        prism_which_boosted = user_prisms[0]
+                        prism_which_boosted = user_prisms[0] if user_prisms else total_prisms[0]
                     else:
                         # boost from any prism
-                        total_prisms = await Prism.collect("guild_id = $1 ORDER BY random() LIMIT 1", message.guild.id)
                         prism_which_boosted = total_prisms[0]
 
                     if prism_which_boosted.user_id == message.author.id:
@@ -2549,22 +3079,22 @@ async def on_message(message: discord.Message) -> None:
                     except IndexError:
                         overflow = True
                         le_emoji = cattypes[-1]
-                        if not channel.forcespawned:
+                        if not channel.forcespawned and server.do_rain:
                             if idx_shift == len(cattypes) + 1:
                                 rainboost = 1200
                             else:
                                 rainboost = 600
                             log_stats("boost_to_rain", {"length": str(rainboost)})
                             channel.cat_rains += int(rainboost / 60) * 22
+                            force_rain_summary = config.cat_cought_rain.get(channel.channel_id, {}).copy()
+                            decided_time = random.uniform(1, 2)
+                            channel.rain_should_end = int(time.time() + decided_time)
+                            channel.yet_to_spawn = 0
                             if channel.cat_rains > int(rainboost / 60) * 22:
                                 await message.channel.send(f"# ‼️‼️ RAIN EXTENDED BY {int(rainboost / 60)} MINUTES ‼️‼️")
                                 await message.channel.send(f"# ‼️‼️ RAIN EXTENDED BY {int(rainboost / 60)} MINUTES ‼️‼️")
                                 await message.channel.send(f"# ‼️‼️ RAIN EXTENDED BY {int(rainboost / 60)} MINUTES ‼️‼️")
-                            elif server.do_rain:
-                                force_rain_summary = config.cat_cought_rain.get(channel.channel_id, {}).copy()
-                                decided_time = random.uniform(1, 2)
-                                channel.rain_should_end = int(time.time() + decided_time)
-                                channel.yet_to_spawn = 0
+                            else:
                                 config.cat_cought_rain[channel.channel_id] = {}
                                 config.rain_starter[channel.channel_id] = message.author.id
                                 bot.loop.create_task(rain_recovery_loop(channel))
@@ -2593,7 +3123,7 @@ async def on_message(message: discord.Message) -> None:
                             config.cat_cought_rain[channel.channel_id][i] = []
                         config.cat_cought_rain[channel.channel_id][i].append(f"<@{user.user_id}>")
 
-                if random.randint(0, 5) == 0:
+                if random.randint(0, 7) == 0:
                     # shill rains
                     suffix_string += f"\n☔ get tons of cats and have fun: {get_command_mention('rain')}"
                 if random.randint(1, 20) == 1:
@@ -2619,7 +3149,6 @@ async def on_message(message: discord.Message) -> None:
                     # default
                     coughstring = "{username} cought {emoji} {type} cat!!!!1!\nYou now have {count} {cats} of dat type!!!\nthis fella was cought in {time}!!!!"
 
-                view = None
                 button = None
 
                 async def dark_market_cutscene(interaction: discord.Interaction) -> None:
@@ -2667,10 +3196,6 @@ async def on_message(message: discord.Message) -> None:
                         url="https://discord.gg/staring",
                     )
 
-                if button:
-                    view = View(timeout=VIEW_TIMEOUT)
-                    view.add_item(button)
-
                 if vote_time_user.tutorial_state < 10 and vote_time_user.tutorial_state not in [0, 2]:
                     suffix_string += f"\n👋 Check out the {get_command_mention('tutorial')} (includes a free gift!)"
 
@@ -2685,13 +3210,14 @@ async def on_message(message: discord.Message) -> None:
                         pass
 
                 is_rain_catch = cat_rain_end or channel.cat_rains > 0
+                belated_entry["is_rain"] = is_rain_catch
 
                 async def send_confirm() -> discord.Message | None:
+                    nonlocal suffix_string
                     try:
                         assert le_emoji is not None
-                        kwargs = {}
-                        if view:
-                            kwargs["view"] = view
+
+                        suffix_string = suffix_string.rstrip().replace("\n", "\n-# ")
 
                         catch_text = (
                             coughstring.replace("{username}", message.author.name.replace("_", "\\_"))
@@ -2705,35 +3231,44 @@ async def on_message(message: discord.Message) -> None:
 
                         if is_rain_catch:
                             cat_spawn = send_target.get_partial_message(cat_temp)
-                            result = await cat_spawn.edit(content=catch_text, attachments=[], **kwargs)
+                            view = LayoutView(timeout=1 if not button or button.url else VIEW_TIMEOUT)
+                            view.add_item(TextDisplay(catch_text))
+                            if button:
+                                view.add_item(ActionRow(button))
+                            try:
+                                _ = await asyncio.wait_for(temp_message_queue[cat_temp].get(), timeout=0.5)
+                            except TimeoutError:
+                                pass
+                            result = await cat_spawn.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
                             return result
 
-                        result = await send_target.send(catch_text, **kwargs)
-
-                        if server.auto_delete_catches:
-                            # button do stuff = button stay... for now-
-                            delay = 30 if (button and button.callback) else 10
-                            await result.delete(delay=delay)
-
+                        if button:
+                            view = View(timeout=1 if button.url else VIEW_TIMEOUT)
+                            view.add_item(button)
+                            result = await send_target.send(catch_text, view=view)
+                        else:
+                            result = await send_target.send(catch_text)
                         return result
 
                     except Exception:
-                        # Silently fail if we can't send the confirmation message (e.g. permission issues)
                         pass
 
-                try:
-                    if time_caught >= 0:
-                        config.belated_catchers[message.channel.id] = {
-                            "time": time_caught,
-                            "users": [message.author.id],
-                            "timestamp": current_time,
-                            "cattype": channel.cattype,
-                            "is_rain": cat_rain_end or channel.cat_rains > 0,
-                            "late_catchers": [(message.author.id, None)],
-                            "full_event": asyncio.Event(),
-                        }
-                except Exception:
-                    pass
+                user.total_catches += 1
+                user.last_catch = int(time.time())
+                user.last_catch_channel = message.channel.id
+                if do_time:
+                    user.total_catch_time += int(time_caught)
+
+                # handle fastest and slowest catches
+                if do_time and time_caught < user.time:
+                    user.time = time_caught
+                if do_time and time_caught > user.timeslow:
+                    user.timeslow = time_caught
+
+                if channel.cat_rains > 0:
+                    user.rain_participations += 1
+
+                await user.save()
 
                 if server.legacy_catching:
                     await asyncio.gather(delete_cat(), send_confirm())
@@ -2746,28 +3281,12 @@ async def on_message(message: discord.Message) -> None:
                             bonus_chance,
                             result,
                             is_rain=is_rain_catch,
+                            entry=belated_entry,
                         )
                     )
 
                 log_stats("precatch", {"amount": "1", "cattype": channel.cattype})
                 log_stats("postcatch", {"amount": str(silly_amount), "cattype": le_emoji})
-
-                user.total_catches += 1
-                user.last_catch = time.time()
-                user.last_catch_channel = message.channel.id
-                if do_time:
-                    user.total_catch_time += time_caught
-
-                # handle fastest and slowest catches
-                if do_time and time_caught < user.time:
-                    user.time = time_caught
-                if do_time and time_caught > user.timeslow:
-                    user.timeslow = time_caught
-
-                if channel.cat_rains > 0:
-                    user.rain_participations += 1
-
-                await user.save()
 
                 if sparkle_fired and not user.lucky:
                     await achemb(message, "lucky", "send")
@@ -2805,6 +3324,7 @@ async def on_message(message: discord.Message) -> None:
                     await achemb(message, "certified_yapper", "send")
 
                 # handle battlepass
+                await refresh_quests(user)
                 quests = await build_catch_quests(user, channel.cattype, time_caught, did_boost)
 
                 # handle catnip bounties
@@ -2830,11 +3350,10 @@ async def on_message(message: discord.Message) -> None:
                     vote_time_user.tutorial_state = 3
                     await vote_time_user.save()
             finally:
+                if cat_rain_end:
+                    await channel.save()
+                    bot.loop.create_task(rain_end(message, channel, force_rain_summary))
                 if decided_time:
-                    if cat_rain_end:
-                        await channel.save()
-                        bot.loop.create_task(rain_end(message, channel, force_rain_summary))
-
                     # shift decided_time to reduce load
                     if decided_time > 10:
                         # ignore cat rains
@@ -2866,11 +3385,11 @@ async def on_message(message: discord.Message) -> None:
 
 
 # the message when cat gets added to a new server
-async def on_guild_join(guild: discord.Guild) -> None:
-    def verify(ch: discord.TextChannel | None) -> bool:
-        return bool(ch) and ch.permissions_for(guild.me).send_messages
+async def on_guild_join(guild: discord.Guild, user: discord.User) -> None:
+    def verify(ch: discord.abc.GuildChannel | None) -> bool:
+        return bool(ch) and isinstance(ch, discord.TextChannel) and ch.permissions_for(me).send_messages
 
-    def find(patt: str, channels: list[discord.TextChannel]) -> discord.TextChannel | None:
+    def find(patt: str, channels: list[discord.abc.GuildChannel]) -> discord.abc.GuildChannel | None:
         for i in channels:
             if patt in i.name:
                 return i
@@ -2888,14 +3407,34 @@ async def on_guild_join(guild: discord.Guild) -> None:
     found = False
     ch = None
     names = ["cat", "bot", "command", "welcome", "general"]
+
+    assert bot.user is not None
+    bot_id = bot.user.id
+
+    async def fetch_join_context():
+        for attempt in range(3):
+            try:
+                return await guild.fetch_member(bot_id), await guild.fetch_channels()
+            except discord.NotFound as e:
+                if e.code != 10004:
+                    raise
+                if attempt == 2:
+                    return None
+                await asyncio.sleep(1)
+        return None
+
+    loaded = await fetch_join_context()
+    if loaded is None:
+        return
+    me, channels = loaded
     for name in names:
-        ch = find(name, guild.text_channels)
+        ch = find(name, list(channels))
         if verify(ch):
             found = True
             break
 
     if not found:
-        for ch in guild.text_channels:
+        for ch in channels:
             if verify(ch):
                 found = True
                 break
@@ -2907,24 +3446,23 @@ async def on_guild_join(guild: discord.Guild) -> None:
 
     msg = f"""{unofficial_note}
 Thanks for adding me!
-Use `/setup` to start (creating a new channel just for Cat Bot is recommended)!
+Use `/mod setup` to start (creating a new channel just for Cat Bot is recommended)!
 Join the support server here: https://discord.gg/staring
 Have a nice day :)"""
 
     try:
         if found:
             assert ch is not None
+            assert isinstance(ch, discord.TextChannel)
             await ch.send(msg)
             log_stats("welcome_message")
     except Exception:
         pass
 
     try:
-        async for entry in guild.audit_logs(action=discord.AuditLogAction.bot_add, limit=20):
-            if bot.user and entry.target and entry.user and entry.target.id == bot.user.id:
-                await entry.user.send(msg)
-                log_stats("welcome_dm")
-                break
+        if user:
+            await user.send(msg)
+            log_stats("welcome_dm")
     except Exception:
         pass
 
@@ -2943,21 +3481,6 @@ Have a nice day :)"""
 
     await server.save()
 
-    try:
-        if config.INVITE_LOGS_CHANNEL:
-            ch = bot.get_partial_messageable(config.INVITE_LOGS_CHANNEL)
-            await ch.send(f"~#{server_count:,} | {guild.member_count:,} members | Invite source: {source}")
-    except Exception:
-        pass
-
-
-# keep db server name in sync
-async def on_guild_update(before: discord.Guild, after: discord.Guild) -> None:
-    if before.name != after.name:
-        server = await Server.get_or_create(server_id=after.id)
-        server.name = after.name
-        await server.save()
-
 
 # 0 - not started
 # 1 - seen cta message on catch, /tutorial required
@@ -2968,8 +3491,9 @@ async def on_guild_update(before: discord.Guild, after: discord.Guild) -> None:
 # 6 - /leaderboards done, fourth tutorial page shown, /achievements required
 # 7 - /achievements done, fifth tutorial page shown, /battlepass required
 # 8 - /battlepass done, sixth tutorial page shown, pack open required
-# 9 - pack open done, final page shown, rain given
-# 10 - tutorial complete
+# 9 - pack open done, seventh page shown, rain given, /hub required
+# 10 - last page shown
+# 11 - tutorial complete
 async def get_tutorial_view(user_id: int) -> LayoutView:
     user = await User.get_or_create(user_id=user_id)
     if user.tutorial_state == 0:
@@ -2981,7 +3505,11 @@ async def get_tutorial_view(user_id: int) -> LayoutView:
             user.tutorial_state = 2
             container = Container(
                 f"## Welcome to {get_emoji('staring_cat')} Cat Bot!",
-                "🐈 The main goal of the bot is to __catch cats__. You can do that by waiting for one to appear - it will look like on the image below (there is usually one every couple of minutes), then simply saying `cat` in the chat. Be quick - after the first person catches the cat, only the first *3 people* within *5 seconds* also get it.",
+                (
+                    "🐈 The main goal of the bot is to __catch cats__. You can do that by waiting for one to appear - it will look like on the image below "
+                    "(there is usually one every couple of minutes), then simply saying `cat` in the chat. Be quick - after the first person catches the cat, "
+                    "only the first *3 people* within *5 seconds* also get it."
+                ),
                 "**Go try it!**",
                 discord.ui.MediaGallery(
                     discord.MediaGalleryItem("https://cdn.discordapp.com/attachments/967080927937323138/1509316534462578838/tutorial1.png")
@@ -2993,15 +3521,18 @@ async def get_tutorial_view(user_id: int) -> LayoutView:
         case 3 | 4:
             user.tutorial_state = 4
             container = Container(
-                "Well done! To see the cat you just caught, run `/inventory`!",
+                f"Well done! To see the cat you just caught, run {get_command_mention('inventory')}!",
                 "===",
                 f"-# Progress: {get_emoji('staring_square') * user.tutorial_state}{'⬛' * (10 - user.tutorial_state)} {get_emoji('2rain')}",
             )
             view.add_item(container)
         case 5:
             container = Container(
-                "This is your inventory. It's the place you can see your cat collection and some basic stats. You can also see anyone else's inventory by using `/inventory @username`.",
-                "Lets run `/leaderboards` to see the best cat catchers in your server!",
+                (
+                    "This is your inventory. It's the place you can see your cat collection and some basic stats. "
+                    "You can also see anyone else's inventory by using `/inventory @username`."
+                ),
+                f"Lets run {get_command_mention('leaderboards')} to see the best cat catchers in your server!",
                 discord.ui.MediaGallery(
                     discord.MediaGalleryItem("https://cdn.discordapp.com/attachments/967080927937323138/1509316535108243608/tutorial2.png")
                 ),
@@ -3012,15 +3543,19 @@ async def get_tutorial_view(user_id: int) -> LayoutView:
         case 6:
             container = Container(
                 "Nice! Interacting with others is a big part of Cat Bot - don't be afraid to `/trade` with them or ask for advice!",
-                "Speaking about important things, let's check out `/achievements`!",
+                f"Speaking about important things, let's check out {get_command_mention('achievements')}!",
                 "===",
                 f"-# Progress: {get_emoji('staring_square') * user.tutorial_state}{'⬛' * (10 - user.tutorial_state)} {get_emoji('2rain')}",
             )
             view.add_item(container)
         case 7:
             container = Container(
-                f"Cat Bot has *a bunch* of {get_emoji('ach')} achievements, from very simple ones to {get_emoji('demonic_ach')} __ones which take months to complete__. If you ever feel unsure what to do, try completing some! You will also be able to discover a bunch of Cat Bot this way.",
-                "Okay, the last important thing - run `/battlepass`.",
+                (
+                    f"Cat Bot has *a bunch* of {get_emoji('ach')} achievements, from very simple ones to {get_emoji('demonic_ach')} "
+                    "__ones which take months to complete__. If you ever feel unsure what to do, try completing some! "
+                    "You will also be able to discover a bunch of Cat Bot this way."
+                ),
+                f"Okay, the last important thing - run {get_command_mention('battlepass')}.",
                 "===",
                 f"-# Progress: {get_emoji('staring_square') * user.tutorial_state}{'⬛' * (10 - user.tutorial_state)} {get_emoji('2rain')}",
             )
@@ -3028,26 +3563,32 @@ async def get_tutorial_view(user_id: int) -> LayoutView:
         case 8:
             container = Container(
                 "⬆️ Cat Bot's Battlepass *(or Cattlepass)* is the main non-catching way of getting cats.",
-                f"There are 3 quests which give you XP, and every couple hundred XP you will get some {get_emoji('goldpack')} __Packs__, which you can open via `/packs` to get some cats! Quests refresh 12 hours after completing them.",
+                (
+                    f"There are 3 quests which give you XP, and every couple hundred XP you will get some {get_emoji('goldpack')} __Packs__, "
+                    f"which you can open via {get_command_mention('packs')} to get some cats! Quests refresh 12 hours after completing them."
+                ),
                 "**Try completing some quests and opening a pack!**",
                 "===",
                 f"-# Progress: {get_emoji('staring_square') * user.tutorial_state}{'⬛' * (10 - user.tutorial_state)} {get_emoji('2rain')}",
             )
             view.add_item(container)
         case 9:
-            user.tutorial_state = 10
             if not user.claimed_free_rain:
                 user.claimed_free_rain = True
                 user.rain_minutes += 2
+            user.tutorial_state = 10
             container = Container(
                 "Nice! One last thing - catching gets __a lot more fun__ if you use the various *power-ups* inside Cat Bot!",
-                f"These include {get_emoji('prism')} `/Prism`s, {get_emoji('catnip')} `/Catnip`, 💫 `/Bless`ings, and ☔ `/Rain`.",
-                "Speaking of the last one, for completing the tutorial you get **+2 free ☔ Rain Minutes**! You can use them via `/rain`.",
+                (
+                    f"These include {get_emoji('prism')} {get_command_mention('prism')}s, {get_emoji('catnip')} {get_command_mention('catnip')}, "
+                    f"💫 blessings, and ☔ {get_command_mention('rain')}."
+                ),
+                f"Speaking of the latter, for completing the tutorial you get **+2 free ☔ Rain Minutes**! You can use them via {get_command_mention('rain')}.",
                 "===",
                 '-# ✅ Tutorial Complete! Go catch cats, do some achievements like saying "i read help", or discover the power-ups! Have fun!',
             )
             view.add_item(container)
-        case 10:
+        case 10 | 11:
             button = Button(label="Restart Tutorial")
             button.callback = restart_tutorial
             view.add_item(
@@ -3071,103 +3612,94 @@ async def restart_tutorial(interaction: discord.Interaction) -> None:
 
 @bot.tree.command(description="A guide to help you get started with Cat Bot!")
 async def tutorial(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
     await message.response.send_message(view=await get_tutorial_view(message.user.id), ephemeral=True)
 
 
-@bot.tree.command(description="Roll the credits")
-async def credits(message: discord.Interaction):
-    if not gen_credits:
-        await message.response.send_message(
-            "credits not yet ready! this is a very rare error, congrats.",
-            ephemeral=True,
-        )
-        return
-
-    embedVar = discord.Embed(title="Cat Bot", color=Colors.brown, description=gen_credits).set_thumbnail(
-        url="https://wsrv.nl/?url=raw.githubusercontent.com/milenakos/cat-bot/main/images/cat.png"
-    )
-
-    await message.response.send_message(embed=embedVar)
-
-
-@bot.tree.command(description="add cat bot to your server")
-async def invite(message: discord.Interaction):
-    assert bot.user is not None
-    view = View(timeout=1)
-    invite_button = Button(label="Invite", url=discord.utils.oauth_url(bot.user.id, scopes=None))
-    view.add_item(invite_button)
-    await message.response.send_message("Click the button below to invite Cat Bot to your server!", view=view)
-
-
-@bot.tree.command(description="View various info and stats about the bot")
+@bot.tree.command(description="View Cat Bot info, credits, ping; wiki, invite, store, vote links")
 async def info(message: discord.Interaction):
     assert message.guild is not None
-    embed = discord.Embed(title="Cat Bot Info", color=Colors.brown)
-    try:
-        assert COMMIT != "unknown"
-        proc = await asyncio.create_subprocess_exec("git", "show", "-s", "--format=%ct", COMMIT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, _ = await proc.communicate()
-        git_timestamp = int(stdout.decode("utf-8").strip())
-    except Exception:
-        git_timestamp = 0
+    guild = message.guild
 
-    embed.description = f"""
-**__System__**
-OS Version: `{platform.system()} {platform.release()}`
-Python Version: `{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}`
-discord.py Version: `{discord.__version__}{"-catbot" if "localhost" in str(discord.gateway.DiscordWebSocket.DEFAULT_GATEWAY) else ""}`
-CPU usage: `{psutil.cpu_percent():.1f}%`
-RAM usage: `{psutil.virtual_memory().percent:.1f}%`
+    async def gen_info_text() -> str:
+        try:
+            assert COMMIT != "unknown"
+            proc = await asyncio.create_subprocess_exec(
+                "git", "show", "-s", "--format=%ct", COMMIT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await proc.communicate()
+            git_timestamp = int(stdout.decode("utf-8").strip())
+        except Exception:
+            git_timestamp = 0
 
-**__Tech__**
-Last hard restart: <t:{int(config.HARD_RESTART_TIME)}:R>
-Last soft restart: <t:{int(config.SOFT_RESTART_TIME)}:R>
-Commit: `{COMMIT[:7]}`
-Commit time: {f"<t:{int(git_timestamp)}:R>" if git_timestamp else "N/A"}
-Loops since soft restart: `{loop_count + 1:,}`
+        try:
+            latency = round(bot.latency * 1000)
+        except Exception:
+            latency = "infinite"
 
-Guild shard: `{message.guild.shard_id:,}`
-Guild cluster: `{int(message.guild.shard_id / len(bot.shards)) if config.CLUSTERING else "N/A"}`
-Guilds in cluster: `{format(len(bot.guilds), ",") if config.CLUSTERING else "N/A"}`
+        db_counts = {}
+        for table in ["profile", "user", "channel", "prism", "server"]:
+            res = await _get_pool().fetchval(f"SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.{table}'::regclass;")
+            db_counts[table] = res
 
-**__Global Stats__**
-Guilds: `{f"{server_count:,}" if server_count else "..."}`
-DB Profiles: `{await _get_pool().fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.profile'::regclass;"):,}`
-DB Users: `{await _get_pool().fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.user'::regclass;"):,}`
-DB Channels: `{await _get_pool().fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.channel'::regclass;"):,}`
-DB Prisms: `{await _get_pool().fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.prism'::regclass;"):,}`
-DB Servers: `{await _get_pool().fetchval("SELECT reltuples::bigint FROM pg_class WHERE oid = 'public.server'::regclass;"):,}`
+        return f"""
+OS: `{platform.system()} {platform.release()}`
+Python: `{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}`, discord.py: `{discord.__version__}`
+CPU: `{psutil.cpu_percent():.1f}%`, RAM: `{psutil.virtual_memory().percent:.1f}%`
+Hard restart: <t:{int(config.HARD_RESTART_TIME)}:R>, soft restart: <t:{int(config.SOFT_RESTART_TIME)}:R> ({loop_count + 1:,} loops)
+Commit: `{COMMIT[:7]}`, {f"<t:{int(git_timestamp)}:R>" if git_timestamp else "N/A"}
+Ping: `{latency}ms`
+Guild shard: `{guild.shard_id:,}`, cluster: `{int(guild.shard_id / len(bot.shards)) if config.CLUSTERING else "N/A"}`
+Guilds: `{server_count}`, in cluster: `{format(len(bot.guilds), ",") if config.CLUSTERING else "N/A"}`
+Profiles: `{db_counts["profile"]:,}`, Users: `{db_counts["user"]:,}`, Channels: `{db_counts["channel"]:,}`, Servers: `{db_counts["server"]:,}`
 """
 
-    await message.response.send_message(embed=embed)
+    def make_tab_button(label: str, tab: str, current_tab: str) -> Button:
+        async def switch_tab(interaction: discord.Interaction) -> None:
+            if interaction.user.id != message.user.id:
+                await do_funny(interaction)
+                return
+            await interaction.response.edit_message(view=await gen_view(tab))
 
+        is_current = tab == current_tab
+        button = Button(label=label, style=ButtonStyle.blurple if is_current else ButtonStyle.gray)
+        button.callback = switch_tab
+        return button
 
-@bot.tree.command(description="Confused? Check out the Cat Bot Wiki!")
-async def wiki(message: discord.Interaction):
-    await message.response.send_message(embed=discord.Embed(title="Cat Bot Wiki", color=Colors.brown, description="\n".join(data.wiki_lines)))
+    async def gen_view(tab: str) -> LayoutView:
+        assert bot.user is not None
+        if tab == "credits":
+            content = gen_credits or "credits not yet ready! this is a very rare error, congrats."
+        else:
+            content = await gen_info_text()
 
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(
+            Container(
+                "## Cat Bot",
+                ActionRow(make_tab_button("Info", "info", tab), make_tab_button("Credits", "credits", tab)),
+                "===",
+                content,
+            )
+        )
+        view.add_item(
+            ActionRow(
+                Button(label="Invite", emoji="➕", url=discord.utils.oauth_url(bot.user.id, scopes=None)),
+                Button(label="Vote", emoji=get_emoji("topgg"), url="https://top.gg/bot/966695034340663367/vote"),
+                Button(label="Store", emoji="🛒", url="https://catbot.shop"),
+                Button(label="Wiki", emoji="📚", url="https://catbot.wiki"),
+            )
+        )
+        return view
 
-@bot.tree.command(description="Consult the ancient cat oracle for a purrsonalized fortune")
-async def fortune(interaction: discord.Interaction):
-    rng = random.Random(interaction.user.id + discord.utils.utcnow().date().toordinal())
-
-    embed = discord.Embed(
-        title=f"🔮 {rng.choice(data.cat_fortune_titles)}",
-        description=(
-            f"😺 {rng.choice(data.cat_fortunes)}\n\n"
-            f"**Lucky cat type:** {rng.choice(cattypes)}\n"
-            f"**Lucky number:** {rng.randint(1, 9)}\n"
-            f"**Lucky activity:** {rng.choice(data.cat_activities)}"
-        ),
-        color=Colors.brown,
-    )
-
-    embed.set_footer(text="Fortunes reset daily • Your fate is sealed (until tomorrow)")
-    await interaction.response.send_message(embed=embed)
+    await message.response.send_message(view=await gen_view("info"))
 
 
 @bot.tree.command(description="Read The Cat Bot Times™️")
 async def news(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
     user = await User.get_or_create(user_id=message.user.id)
     buttons = []
     current_state = user.news_state.strip()
@@ -3184,7 +3716,7 @@ async def news(message: discord.Interaction):
                 await do_funny(interaction)
                 return
             await regen_buttons()
-            await interaction.response.edit_message(view=generate_page(current_page))
+            await interaction.response.edit_message(view=await generate_page(current_page))
 
         current_state = user.news_state.strip()
         if current_state[news_id] not in "123456789":
@@ -3202,7 +3734,12 @@ async def news(message: discord.Interaction):
             case 0:
                 embed = Container(
                     "## 📜 Cat Bot Survey (ended)",
-                    "Hello and welcome to The Cat Bot Times:tm:! I kind of want to learn more about your time with Cat Bot because I barely know about it lmao. This should only take a couple of minutes.\n\nGood high-quality responses will win FREE cat rain prizes.\n\nSurvey is closed!",
+                    """Hello and welcome to The Cat Bot Times:tm:! I kind of want to learn more about your time with Cat Bot because I barely know about it lmao
+
+This should only take a couple of minutes.
+Good high-quality responses will win FREE cat rain prizes.
+
+Survey is closed!""",
                     "-# <t:1731168230>",
                 )
                 view.add_item(embed)
@@ -3211,7 +3748,13 @@ async def news(message: discord.Interaction):
             case 1:
                 embed = Container(
                     "## ✨ New Cat Rains perks!",
-                    "Hey there! Buying Cat Rains now gives you access to `/editprofile` command! You can add an image, change profile color, and add an emoji next to your name. Additionally, you will now get a special role in our [discord server](https://discord.gg/staring).\nEveryone who ever bought rains and all future buyers will get it.\nAnyone who bought these abilities separately in the past (known as 'Cat Bot Supporter') have received 10 minutes of Rains as compensation.\n\nThis is a really cool perk and I hope you like it!",
+                    """Hey there! Buying Cat Rains now gives you access to `/editprofile` command!
+You can add an image, change profile color, and add an emoji next to your name. Additionally, you will now get a special role in our [discord server](https://discord.gg/staring).
+
+Everyone who ever bought rains and all future buyers will get it.
+Anyone who bought these abilities separately in the past (known as 'Cat Bot Supporter') have received 10 minutes of Rains as compensation.
+
+This is a really cool perk and I hope you like it!""",
                     Button(label="Cat Bot Store", url="https://catbot.shop"),
                     "-# <t:1732377932>",
                 )
@@ -3221,7 +3764,16 @@ async def news(message: discord.Interaction):
             case 2:
                 embed = Container(
                     "## ☃️ Cat Bot Christmas",
-                    f"⚡ **Cat Bot Wrapped 2024**\nIn 2024 Cat Bot got...\n- 🖥️ *45777* new servers!\n- 👋 *286607* new profiles!\n- {get_emoji('staring_cat')} okay so funny story due to the new 2.1 billion per cattype limit i added a few months ago 4 with 832 zeros cats were deleted... oopsie... there are currently *64105220101255* cats among the entire bot rn though\n- {get_emoji('cat_throphy')} *1518096* achievements get!\nSee last year's Wrapped [here](<https://discord.com/channels/966586000417619998/1021844042654417017/1188573593408385074>).\n\n❓ **New Year Update**\nSomething is coming...",
+                    f"""⚡ **Cat Bot Wrapped 2024**
+In 2024 Cat Bot got...
+- 🖥️ *45777* new servers!
+- 👋 *286607* new profiles!
+- {get_emoji("staring_cat")} okay so funny story due to the new 2.1 billion per cattype limit i added a few months ago 4 with 832 zeros cats were deleted... oopsie... there are currently *64105220101255* cats among the entire bot rn though
+- {get_emoji("cat_throphy")} *1518096* achievements get!
+See last year's Wrapped [here](<https://discord.com/channels/966586000417619998/1021844042654417017/1188573593408385074>).
+
+❓ **New Year Update**
+Something is coming...""",  # noqa: E501
                     "-# <t:1734458962>",
                 )
                 view.add_item(embed)
@@ -3257,7 +3809,7 @@ There are currently no plans to sell a paid cattlepass.""",
 instead of predetermined cat rewards you now unlock Packs! packs have different rarities and have a 30% chance to upgrade a rarity when opening, then 30% for one more upgrade and so on. this means even the most common packs have a small chance to upgrade to the rarest one!
 the rarities are - Wooden {get_emoji("woodenpack")}, Stone {get_emoji("stonepack")}, Bronze {get_emoji("bronzepack")}, Silver {get_emoji("silverpack")}, Gold {get_emoji("goldpack")}, Platinum {get_emoji("platinumpack")}, Diamond {get_emoji("diamondpack")} and Celestial {get_emoji("celestialpack")}!
 the extra reward is now a stone pack instead of 5 random cats too!
-*LETS GO GAMBLING*""",
+*LETS GO GAMBLING*""",  # noqa: E501
                     "-# <t:1740787200>",
                 )
                 view.add_item(embed)
@@ -3279,7 +3831,7 @@ Additionally, in our efforts to manage expenses more effectively, we have replac
 We are committed to resolving these challenges and aim to have everything back on track by **April 2nd**. Thank you for your understanding and continued dedication during this time. Together, we will navigate these changes and emerge stronger.
 
 Best regards,
-[Your Name]""",
+[Your Name]""",  # noqa: E501
                     "-# <t:1743454803>",
                 )
                 view.add_item(embed)
@@ -3322,7 +3874,7 @@ starting june 30th, for the next 5 days you will get points randomly on every ca
 4. sale (ENDED)
 starting june 30th, [catbot.shop](<https://catbot.shop>) will have a sale for the next 5 days! if everything above wasnt enough rain for your fancy you can buy some more with a discount!
 
-aaaaaaaaaaaaaaa""",
+aaaaaaaaaaaaaaa""",  # noqa: E501
                     ActionRow(
                         Button(label="Join our Server", url="https://discord.gg/staring"),
                         Button(label="Cat Bot Store", url="https://catbot.shop"),
@@ -3343,7 +3895,7 @@ it was mostly my fault, but i worked hard to fix everything and i think its most
 
 as a compensation i will give everyone who voted in the past 3 days 2 free gold packs! you can press the button below to claim them. (note you can only claim it in 1 server, choose wisely)
 
-thanks for using cat bot!""",
+thanks for using cat bot!""",  # noqa: E501
                     Button(label="Expired!", disabled=True),
                     "-# <t:1752689941>",
                 )
@@ -3407,7 +3959,7 @@ thanks for using cat bot!""",
 - the old system is completely gone, all process you had in it will be reset
 
 👉 okay now let me explain:
-at each level you will have some bounties you have to complete within a time frame. if you complete the bounties and pay the price, you will be able to choose one of 3 different perks of random rarities {get_emoji("common")}{get_emoji("uncommon")}{get_emoji("rare")}{get_emoji("epic")}{get_emoji("legendary")}. the perks will stack while catnip is active! failing to complete the bounties will bring you one level down and you will lose your last perk. higher levels are harder but give you better perks!""",
+at each level you will have some bounties you have to complete within a time frame. if you complete the bounties and pay the price, you will be able to choose one of 3 different perks of random rarities {get_emoji("common")}{get_emoji("uncommon")}{get_emoji("rare")}{get_emoji("epic")}{get_emoji("legendary")}. the perks will stack while catnip is active! failing to complete the bounties will bring you one level down and you will lose your last perk. higher levels are harder but give you better perks!""",  # noqa: E501
                     "-# <t:1761325200>",
                 )
                 view.add_item(embed)
@@ -3482,16 +4034,7 @@ You will be able to collect them until <t:1771437600> using 2 methods:
             case 15:
                 embed = Container(
                     "## 📈 Welcome to the Stock Market",
-                    """ever wanted to invest your cats into stocks? no? well now you can!
-- /stocks and /portfolio
-- deposit packs to get coins
-- trade shares of stocks with other cat bot users globally
-- earn random rewards from time to time
-- withdraw coins back to packs
-
-i understand this might be overwhelming which is why i added a ton of help buttons throughout the thing! those have much better explanations than this brief overview
-
-ummm good luck and let the line go up!""",
+                    """this was removed.""",
                     "-# <t:1772308800>",
                 )
                 view.add_item(embed)
@@ -3500,7 +4043,10 @@ ummm good luck and let the line go up!""",
             case 16:
                 embed = Container(
                     "## PackOrRain Event (ended)",
-                    "everyone *who votes below* will earn a prize! the prize type will be **whatever option gets most votes**, and the prize amount will be **how many millions of catches** everyone does until the event ends!",
+                    (
+                        "everyone *who votes below* will earn a prize! the prize type will be **whatever option gets most votes**, "
+                        "and the prize amount will be **how many millions of catches** everyone does until the event ends!"
+                    ),
                     "-# the prize will be given to everyone who votes, even if their vote wasn't the winning option.",
                     "===",
                     "**Final Prize**: 2 ☔ Rain Minutes",
@@ -3533,10 +4079,11 @@ ummm good luck and let the line go up!""",
                         Button(label="Vote!", url="https://discord.com/channels/966586000417619998/1021844042654417017"),
                     ),
                     f"### {get_emoji('birthdaypack')} Birthday Packs [ended]",
-                    f"For the next 5 days, you will get a {get_emoji('birthdaypack')} Birthday Pack for every {get_emoji('b_gremlincat')} Baby cat you catch!\nCollect 10 of them to get ☔ **2 free Rain Minutes**!",
+                    f"""For the next 5 days, you will get a {get_emoji("birthdaypack")} Birthday Pack for every {get_emoji("b_gremlincat")} Baby cat you catch!
+Collect 10 of them to get ☔ **2 free Rain Minutes**!""",
                     Section(
                         "### 🎨 Birthday Art Contest [ended]",
-                        "Join our [Discord server](https://discord.gg/staring) to participate in the Birthday Art Contest! 3 winners will get ☔ **100 Rain Minutes** each.",
+                        "Join our Discord server to participate in the Birthday Art Contest! 3 winners will get ☔ **100 Rain Minutes** each.",
                         Button(label="Join the server", url="https://discord.gg/staring"),
                     ),
                     Section(
@@ -3554,7 +4101,7 @@ ummm good luck and let the line go up!""",
                     Container(
                         "## Cat Bot Plush [ended]",
                         "~~[Pre-order now for $2!](https://www.makeship.com/petitions/cat-bot-plush)~~",
-                        "Everyone who pre-ordered will also get ☔ **60 Rain Minutes** and a badge! Run `/plushbadge` to redeem.",
+                        "Everyone who pre-ordered will also get ☔ **60 Rain Minutes** and a badge! [Join our Discord](https://discord.gg/staring) to redeem.",
                         "===",
                         "-# <t:1777921200>",
                     )
@@ -3570,7 +4117,7 @@ ummm good luck and let the line go up!""",
 - {get_emoji("cataine_badge")} *Cataine Badge* - Defeat the Dog Mafia prior to Oct 13 2025 (4200 people)
 - {get_emoji("second_birthday_badge")} *Second Birthday Badge* - Join the Cat Bot Birthday Server on Apr 21 2024 (1708 people)
 - {get_emoji("puzzle_badge")} *Puzzle Badge* - Collect at least 25 puzzle pieces during 2025 Birthday event (8893 people)
-- {get_emoji("plush_badge")} *Plush Badge* - Pre-order the Cat Bot Plush and run `/plushbadge`""",
+- {get_emoji("plush_badge")} *Plush Badge* - Pre-order the Cat Bot Plush ([join our Discord](https://discord.gg/staring) to redeem)""",
                         "we hit the petition goal! i will give everyone who pre-orders (or already did) ☔ **60 Rain Minutes** as well! so",
                         "-# june update will be hype, sry for all the shilling",
                         "===",
@@ -3587,11 +4134,11 @@ ummm good luck and let the line go up!""",
                         """now __the first 3 people to catch within 5 seconds__ of the original catcher will also get the cat, although **without any boosts**! "first-wins-all" was one of the most popular complaints on that one survey i did back in 2024.
 here is a helpful table of what works and what doesnt when you are late:
 - ✅ Progress of catnip bounties, cattlepass quests and /tutorial all trigger within 5s, even outside of 3 people limit
-- ❌ Achievements; activations of catnip perks, prisms, blessings, etc (up to 3 late people will only get +1 unboosted cat)""",
+- ❌ Achievements; activations of catnip perks, prisms, blessings, etc (up to 3 late people will only get +1 unboosted cat)""",  # noqa: E501
                         "2. 🎁 bonus cats",
                         """there is a small chance (around 6.5% on average, *chance is higher for rarer cats*) that a cat is a __bonus cat__. such a cat will have *a minigame* after its caught, in which you can get **+3 more of it** if you succeed. only people who caught the cat can play this minigame (this includes the initial catcher + late catchers, so max of 4 people).
 each of 22 cats has a unique minigame associated with it.
-there is also a new catnip perk which makes these bonus cats more likely (only activates from initial catcher)""",
+there is also a new catnip perk which makes these bonus cats more likely (only activates from initial catcher)""",  # noqa: E501
                         'both of the updates above can be rolled back via "Legacy Catching" toggle in /settings',
                         "3. ☔ rain",
                         """heres how these mechanics work during rain:
@@ -3599,7 +4146,7 @@ there is also a new catnip perk which makes these bonus cats more likely (only a
 - bonus cats give +1 cat to everyone eligible instead of a minigame
 - both are reflected in rain summaries
 these changes were made to not slow down rains. like, i pinky promise they arent slower
-unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats per minute. this results in all rains having atleast +1 more cat, and then approx. +1 more for every 5 minute of length.""",
+unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats per minute. this results in all rains having atleast +1 more cat, and then approx. +1 more for every 5 minute of length.""",  # noqa: E501
                         "===",
                         "-# <t:1782500400>",
                     )
@@ -3609,8 +4156,11 @@ unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats pe
             case 22:
                 embed = Container(
                     "## 😻 250k/Cat Day Event",
-                    f"-# quarter million lets go! and happy international cat day! and {get_command_mention('stocks')} are back!",
-                    "A new catching event, ending <t:1786651200:R>! For every *unique cat type* you catch, you will get a pack! The pack type will be determined by *how many catches everyone globally does*. See below for current event state!",
+                    "-# quarter million lets go! and happy international cat day!",
+                    (
+                        "A new catching event, ending <t:1786651200:R>! For every *unique cat type* you catch, you will get a pack! "
+                        "The pack type will be determined by *how many catches everyone globally does*. See below for current event state!"
+                    ),
                     f"*Final reward:* {get_emoji('silverpack')} Silver Pack",
                     "===",
                     "## 🔥 Cat Day Sale!",
@@ -3664,7 +4214,7 @@ unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats pe
             await do_funny(interaction)
             return
         current_page -= 1
-        await interaction.response.edit_message(view=generate_page(current_page))
+        await interaction.response.edit_message(view=await generate_page(current_page))
 
     async def next_page(interaction: discord.Interaction) -> None:
         nonlocal current_page
@@ -3672,7 +4222,7 @@ unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats pe
             await do_funny(interaction)
             return
         current_page += 1
-        await interaction.response.edit_message(view=generate_page(current_page))
+        await interaction.response.edit_message(view=await generate_page(current_page))
 
     async def mark_all_as_read(interaction: discord.Interaction) -> None:
         if interaction.user.id != message.user.id:
@@ -3681,10 +4231,13 @@ unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats pe
         user.news_state = "1" * len(data.news_list)
         await user.save()
         await regen_buttons()
-        await interaction.response.edit_message(view=generate_page(current_page))
+        await interaction.response.edit_message(view=await generate_page(current_page))
 
-    def generate_page(number: int) -> LayoutView:
+    async def generate_page(number: int) -> LayoutView:
+        assert message.guild is not None
         view = LayoutView(timeout=VIEW_TIMEOUT)
+        profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+        view.add_item(await nav_row(profile, "📰"))
         view.add_item(TextDisplay("Choose an article:"))
 
         # article buttons
@@ -3723,11 +4276,12 @@ unrelated, cat rains were also increased from ~21.818 to a nice round 22 cats pe
             button.callback = next_page
             last_row.add_item(button)
 
+        view.add_item(Separator())
         view.add_item(last_row)
 
         return view
 
-    await message.response.send_message(view=generate_page(current_page))
+    await send_or_edit(message, view=await generate_page(current_page))
     await achemb(message, "news", "followup")
 
 
@@ -3741,10 +4295,16 @@ async def tiktok(message: discord.Interaction, text: str):
             return
 
     if text == "bwomp":
-        file = discord.File("assets/bwomp.mp3", filename="bwomp.mp3")
+        file = discord.File("assets/bwomp.mp3")
         await message.response.send_message(file=file)
         await achemb(message, "bwomp", "followup")
         return
+
+    if len(text) > 300:
+        await message.response.send_message("must be 300 characters or less", ephemeral=True)
+        return
+
+    await message.response.defer()
 
     try:
         async with (
@@ -3753,6 +4313,7 @@ async def tiktok(message: discord.Interaction, text: str):
                 "https://tiktok-tts.weilnet.workers.dev/api/generation",
                 json={"text": text, "voice": "en_us_001"},
                 headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"},
+                timeout=aiohttp.ClientTimeout(total=5),
             ) as response,
         ):
             stuff = await response.json()
@@ -3760,13 +4321,14 @@ async def tiktok(message: discord.Interaction, text: str):
                 ba = "data:audio/mpeg;base64," + stuff["data"]
                 f.write(base64.b64decode(ba))
                 f.seek(0)
-                await message.response.send_message(file=discord.File(fp=f, filename="output.mp3"))
+                await message.followup.send(file=discord.File(fp=f, filename="output.mp3"))
     except Exception:
-        await message.response.send_message("i dont speak guacamole (remove non-english characters, make sure the message is below 300 characters)")
+        await message.followup.send("error. try removing non-english characters, or shortening the message")
+
+    await achemb(message, "tiktoker", "followup")
 
 
-@bot.tree.command(description="(ADMIN) Prevent someone from catching cats for a certain time period")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="Prevent someone from catching cats for a certain time period")
 @discord.app_commands.describe(person="A person to timeout!", timeout="How many seconds? (0 to reset, -1 for infinity)")
 async def preventcatch(message: discord.Interaction, person: discord.User, timeout: int):
     assert message.guild is not None
@@ -3804,8 +4366,7 @@ async def preventcatch(message: discord.Interaction, person: discord.User, timeo
     await message.response.send_message(person.name.replace("_", r"\_") + suffix)
 
 
-@bot.tree.command(description="(ADMIN) Change Cat Bot avatar")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="Change Cat Bot avatar")
 @discord.app_commands.describe(avatar="The avatar to use (leave empty to reset)")
 async def changeavatar(message: discord.Interaction, avatar: discord.Attachment | None = None):
     if avatar and avatar.content_type not in ["image/png", "image/jpeg", "image/gif", "image/webp"]:
@@ -3830,8 +4391,7 @@ async def changeavatar(message: discord.Interaction, avatar: discord.Attachment 
         return
 
 
-@bot.tree.command(description="(ADMIN) Change the cat spawn/appear times")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="Change the cat spawn/appear times")
 @discord.app_commands.describe(
     minimum_time="In seconds, minimum possible time between spawns (leave both empty to reset)",
     maximum_time="In seconds, maximum possible time between spawns (leave both empty to reset)",
@@ -3863,219 +4423,231 @@ async def changetimings(
             )
             return
 
-        channel.spawn_times_min = minimum_time
-        channel.spawn_times_max = maximum_time
-        await channel.save()
+        async def confirm(interaction: discord.Interaction) -> None:
+            if interaction.user != message.user:
+                return await do_funny(interaction)
+            await channel.refresh_from_db()
+            channel.spawn_times_min = minimum_time
+            channel.spawn_times_max = maximum_time
+            await channel.save()
 
+            await interaction.response.edit_message(
+                content=f"Success! The spawn times are now {minimum_time} to {maximum_time} seconds. Note: the changes will only apply after the next spawn.",
+                view=None,
+            )
+
+        button = Button(label="Confirm")
+        button.callback = confirm
+        view = View(timeout=VIEW_TIMEOUT)
+        view.add_item(button)
         await message.response.send_message(
-            f"Success! The spawn times are now {minimum_time} to {maximum_time} seconds. Please note the changes will only apply after the next spawn."
+            "For optimal gameplay experience, it's recommended to not change the default spawn timings. Do you still wish to continue?", view=view
         )
     else:
         await message.response.send_message("Please input all times.", ephemeral=True)
 
 
-@bot.tree.command(description="(ADMIN) Change the cat appear and cought message texts")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="Change the cat appear and cought message texts")
 async def changemessage(message: discord.Interaction):
     assert isinstance(message.channel, GuildMessageable)
-    caller = message.user
     if not (channel := await Channel.get_or_none(channel_id=message.channel.id)):
         await message.response.send_message("pls setup this channel first", ephemeral=True)
         return
 
-    # this is the silly popup when you click the button
-    class InputModal(Modal):
-        def __init__(self, type: str):
-            super().__init__(
-                title=f"Change {type} Message",
-                timeout=VIEW_TIMEOUT,
-            )
-
-            self.type = type
-
-            if self.type == "Appear":
-                default = channel.appear if channel.appear else '{emoji} {type} cat has appeared! Type "cat" to catch it!'
-            else:
-                default = (
-                    channel.cought
-                    if channel.cought
-                    else "{username} cought {emoji} {type} cat!!!!1!\nYou now have {count} {cats} of dat type!!!\nthis fella was cought in {time}!!!!"
-                )
-
-            self.input = TextInput(
-                min_length=0,
-                max_length=1000,
-                label="Input",
-                style=discord.TextStyle.long,
-                required=False,
-                default=default,
-            )
-            self.add_item(self.input)
-
-        async def on_submit(self, interaction: discord.Interaction) -> None:
-            await channel.refresh_from_db()
-            if not channel:
-                await message.response.send_message("this channel is not /setup-ed", ephemeral=True)
-                return
-            input_value = self.input.value
-
-            # check if all placeholders are there
-            if input_value != "":
-                check = ["{emoji}", "{type}"] + (["{username}", "{count}", "{time}"] if self.type == "Cought" else [])
-
-                for i in check:
-                    if i not in input_value:
-                        await interaction.response.send_message(
-                            f"nuh uh! you are missing `{i}`.\nyou must include the placeholders exactly like they are shown, the values will be replaced by cat bot when it uses them.",
-                            ephemeral=True,
-                        )
-                        return
-                    elif input_value.count(i) > 10:
-                        await interaction.response.send_message(f"nuh uh! you are using too much of `{i}`.", ephemeral=True)
-                        return
-
-                # check there are no emojis as to not break catching
-                for i in allowedemojis:
-                    if i in input_value:
-                        await interaction.response.send_message(f"nuh uh! you cant use `{i}`. sorry!", ephemeral=True)
-                        return
-
-                icon = get_emoji("finecat")
-                await interaction.response.send_message(
-                    "Success! Here is a preview:\n"
-                    + input_value.replace("{emoji}", str(icon))
-                    .replace("{type}", "Fine")
-                    .replace("{username}", "Cat Bot")
-                    .replace("{count}", "1")
-                    .replace("{cats}", plural("cat", 1))
-                    .replace("{time}", "69 years 420 days")
-                )
-            else:
-                await interaction.response.send_message("Reset to defaults.")
-
-            if self.type == "Appear":
-                channel.appear = input_value
-            else:
-                channel.cought = input_value
-
-            await channel.save()
-
-    # helper to make the above popup appear
-    async def ask_appear(interaction: discord.Interaction) -> None:
-        nonlocal caller
-
-        if interaction.user != caller:
-            await do_funny(interaction)
-            return
-
-        modal = InputModal("Appear")
-        await interaction.response.send_modal(modal)
-
-    async def ask_catch(interaction: discord.Interaction) -> None:
-        nonlocal caller
-
-        if interaction.user != caller:
-            await do_funny(interaction)
-            return
-
-        modal = InputModal("Cought")
-        await interaction.response.send_modal(modal)
-
-    embed = discord.Embed(
-        title="Change appear and cought messages",
-        description="""below are buttons to change them.
-they are required to have all placeholders somewhere in them.
-you must include the placeholders exactly like they are shown below, the values will be replaced by cat bot when it uses them.
-that being:
-
-for appear:
-`{emoji}`, `{type}`
-
-for cought:
-`{emoji}`, `{type}`, `{username}`, `{count}`, `{time}`
-
-optionally, you can also use `{cats}` for cought, which will say "cat" or "cats" depending on the count.
-
-missing any of the required ones will result in a failure.
-how to do mentions: `@everyone`, `@here`, `<@userid>`, `<@&roleid>`
-to get ids, run `/getid` with the thing you want to mention.
-if it doesnt work make sure the bot has mention permissions.
-leave blank to reset.""",
-        color=Colors.brown,
+    appear_default = channel.appear or '{emoji} {type} cat has appeared! Type "cat" to catch it!'
+    cought_default = channel.cought or (
+        "{username} cought {emoji} {type} cat!!!!1!\nYou now have {count} {cats} of dat type!!!\nthis fella was cought in {time}!!!!"
     )
 
-    button1 = Button(label="Appear Message", style=ButtonStyle.blurple)
-    button1.callback = ask_appear
+    async def update_messages(interaction: discord.Interaction) -> None:
+        appear_input = modal.find_item(1)
+        cought_input = modal.find_item(2)
+        assert isinstance(appear_input, TextInput)
+        assert isinstance(cought_input, TextInput)
 
-    button2 = Button(label="Catch Message", style=ButtonStyle.blurple)
-    button2.callback = ask_catch
+        await channel.refresh_from_db()
+        if not channel:
+            await interaction.response.send_message("this channel is not /mod setup-ed", ephemeral=True)
+            return
 
-    view = View(timeout=VIEW_TIMEOUT)
-    view.add_item(button1)
-    view.add_item(button2)
+        values = [
+            ("Appear", appear_input.value, ["{emoji}", "{type}"]),
+            ("Cought", cought_input.value, ["{emoji}", "{type}", "{username}", "{count}", "{time}"]),
+        ]
+        for name, input_value, placeholders in values:
+            if input_value == "":
+                continue
+            for placeholder in placeholders:
+                if placeholder not in input_value:
+                    await interaction.response.send_message(
+                        f"""nuh uh! {name.lower()} message is missing `{placeholder}`.
+you must include the placeholders exactly like they are shown, the values will be replaced by cat bot when it uses them.""",
+                        ephemeral=True,
+                    )
+                    return
+                if input_value.count(placeholder) > 10:
+                    await interaction.response.send_message(f"nuh uh! you are using too much of `{placeholder}`.", ephemeral=True)
+                    return
 
-    await message.response.send_message(embed=embed, view=view)
+            for forbidden_emoji in allowedemojis:
+                if forbidden_emoji in input_value:
+                    await interaction.response.send_message(f"nuh uh! you cant use `{forbidden_emoji}`. sorry!", ephemeral=True)
+                    return
+
+        channel.appear = appear_input.value
+        channel.cought = cought_input.value
+        await channel.save()
+
+        icon = get_emoji("finecat")
+
+        def preview(input_value: str) -> str:
+            return (
+                input_value.replace("{emoji}", str(icon))
+                .replace("{type}", "Fine")
+                .replace("{username}", "Cat Bot")
+                .replace("{count}", "1")
+                .replace("{cats}", plural("cat", 1))
+                .replace("{time}", "69 years 420 days")
+            )
+
+        await interaction.response.send_message(
+            "Appear message:\n"
+            + (preview(appear_input.value) if appear_input.value else "Reset to defaults.")
+            + "\n\nCatch message:\n"
+            + (preview(cought_input.value) if cought_input.value else "Reset to defaults.")
+        )
+
+    modal = Modal(title="Change Cat Messages", timeout=VIEW_TIMEOUT)
+    modal.add_item(
+        TextDisplay(
+            """You must include all `{}` placeholders in your message exactly as they are.
+To mention a user or role, run `/getid` on it.
+Leave blank to reset."""
+        )
+    )
+    modal.add_item(
+        TextInput(
+            min_length=0,
+            max_length=1000,
+            label="Appear Message",
+            placeholder="Required: {emoji}, {type}",
+            style=discord.TextStyle.long,
+            required=False,
+            default=appear_default,
+            id=1,
+        )
+    )
+    modal.add_item(
+        TextInput(
+            min_length=0,
+            max_length=1000,
+            label="Catch Message",
+            placeholder="Required: {emoji}, {type}, {username}, {count}, {time}; optional: {cats}",
+            style=discord.TextStyle.long,
+            required=False,
+            default=cought_default,
+            id=2,
+        )
+    )
+    modal.on_submit = update_messages
+
+    await message.response.send_modal(modal)
 
 
-@bot.tree.command(description="Get ID of a thing")
+@mod_group.command(description="Get ID of a thing")
 async def getid(message: discord.Interaction, thing: discord.User | discord.Role):
     await message.response.send_message(f"The ID of {thing.mention} is {thing.id}\nyou can use it in /changemessage like this: `{thing.mention}`")
 
 
-@bot.tree.command(description="(ADMIN) tune various cat bot things")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="tune various cat bot things")
 async def settings(message: discord.Interaction):
     assert message.guild is not None
     server = await Server.get_or_create(server_id=message.guild.id)
 
-    async def toggle_parameter(interaction: discord.Interaction) -> None:
-        if not interaction.custom_id or interaction.user != message.user:
-            await do_funny(interaction)
-            return
-        parameter = interaction.custom_id
-        server[parameter] = not server[parameter]
-        await server.save()
-        await interaction.response.edit_message(view=await settings_view())
-
-    async def settings_view() -> LayoutView:
+    def settings_modal() -> Modal:
         assert message.guild is not None
-        await server.refresh_from_db()
 
-        def make_section(key, title, description):
-            if server[key]:
-                suffix = "(✅ On)"
-                button = Button(label="Disable", style=ButtonStyle.red, custom_id=key)
-            else:
-                suffix = "(❌ Off)"
-                button = Button(label="Enable", style=ButtonStyle.green, custom_id=key)
-            button.callback = toggle_parameter
-            return Section(f"### {title} {suffix}\n{description}", button)
+        async def update_settings(interaction: discord.Interaction) -> None:
+            basic_settings = modal.find_item(67)
+            advanced_settings = modal.find_item(69)
+            assert isinstance(basic_settings, discord.ui.CheckboxGroup)
+            assert isinstance(advanced_settings, discord.ui.CheckboxGroup)
 
-        view = LayoutView(timeout=VIEW_TIMEOUT)
-        view.add_item(
-            Container(
-                f"## Cat Bot Settings for {message.guild.name}",
-                make_section(
-                    "only_setupped_channels",
-                    "Only in Setupped Channels",
-                    "If enabled, mutes reactions, responses, achievements and cattlepass progress outside of setupped channels",
-                ),
-                make_section("do_reactions", "Reactions", "Controls all Cat Bot reactions"),
-                make_section("do_responses", "Responses", "Controls Cat Bot easter egg responses to specific messages sent"),
-                make_section("mute_achievements", "Mute Achievements", "If enabled, will hide all Cat Bot 'achievement get' messages"),
-                make_section("auto_delete_achievements", "Auto-Delete Achievements", "If enabled, will delete all 'achievement get' messages after 10 seconds"),
-                make_section("auto_delete_catches", "Auto-Delete Catches", "If enabled, will delete all 'user caught' messages after ~10 seconds"),
-                make_section("do_rain", "Cat Rains", "Controls whether Cat Rains can happen"),
-                make_section("do_catnip", "Catnip", "Controls whether catnip is accessible"),
-                make_section(
-                    "anti_double_catch", "Anti-Double Catch", "If enabled, users must wait 5 minutes after catching in one channel to catch in another"
-                ),
-                make_section("legacy_catching", "Legacy Catching", "If enabled, reverts to old catching (first catcher only, no bonus cats)"),
+            await server.refresh_from_db()
+
+            enabled = basic_settings.values + advanced_settings.values
+
+            for i in ["do_responses", "do_rain", "anti_double_catch", "legacy_catching", "only_setupped_channels"]:
+                server[i] = i in enabled
+            await server.save()
+
+            async def change_again(interaction: discord.Interaction) -> None:
+                await server.refresh_from_db()
+                await interaction.response.send_modal(settings_modal())
+
+            view = View(timeout=VIEW_TIMEOUT)
+            button = Button(label="Change Again")
+            button.callback = change_again
+            view.add_item(button)
+            await interaction.response.send_message("Settings saved!", view=view, ephemeral=True)
+
+        modal = Modal(title="Cat Bot Settings")
+
+        options2 = [
+            discord.CheckboxGroupOption(
+                label="Only in Setupped Channels",
+                description="Disables reactions/responses/achs/etc outside of setupped channels",
+                value="only_setupped_channels",
+                default=server.only_setupped_channels,
+            ),
+            discord.CheckboxGroupOption(
+                label="Easter Egg Responses",
+                description="Controls easter egg replies like car/cart/etc",
+                value="do_responses",
+                default=server.do_responses,
+            ),
+        ]
+        modal.add_item(
+            discord.ui.Label(
+                text="Visibility Settings",
+                description="Control whether various Cat Bot things are visible",
+                component=discord.ui.CheckboxGroup(options=options2, id=67, min_values=0, max_values=len(options2), required=False),
             )
         )
-        return view
 
-    await message.response.send_message(view=await settings_view())
+        options = [
+            discord.CheckboxGroupOption(
+                label="Enable Cat Rains",
+                description="Cat Rains are spammy but an important gameplay feature",
+                value="do_rain",
+                default=server.do_rain,
+            ),
+            discord.CheckboxGroupOption(
+                label="Anti-Double Catch",
+                description="If enabled, users must wait 5 minutes after catching in one channel to catch in another",
+                value="anti_double_catch",
+                default=server.anti_double_catch,
+            ),
+            discord.CheckboxGroupOption(
+                label="Legacy Catching",
+                description="If enabled, reverts to old catching (first catcher only, no bonus minigames)",
+                value="legacy_catching",
+                default=server.legacy_catching,
+            ),
+        ]
+        modal.add_item(
+            discord.ui.Label(
+                text="Advanced Settings",
+                description="It's recommended to not change these unless you know what you're doing.",
+                component=discord.ui.CheckboxGroup(options=options, id=69, min_values=0, max_values=len(options), required=False),
+            )
+        )
+
+        modal.on_submit = update_settings
+
+        return modal
+
+    await message.response.send_modal(settings_modal())
 
 
 @bot.tree.command(description="Get Daily cats")
@@ -4084,56 +4656,74 @@ async def daily(message: discord.Interaction):
     await achemb(message, "daily", "followup")
 
 
-@bot.tree.command(description="View when the last cat was caught in this channel, and when the next one might spawn")
+@bot.tree.command(description="View the last cat in this channel, when the next one might spawn, and your last catch")
 async def last(message: discord.Interaction):
+    assert message.guild is not None
     assert isinstance(message.channel, GuildMessageable)
+
+    view = View(timeout=VIEW_TIMEOUT)
+    button = Button(emoji="🔄", label="Refresh", custom_id="refresh:last")
+    button.callback = as_button_callback(last.callback)
+    view.add_item(button)
+
+    kwargs = {"ephemeral": True} if message.type == discord.InteractionType.application_command else {}
+    await send_or_edit(message, content=await build_last_text(message), view=view, **kwargs)
+
+
+async def build_last_text(message: discord.Interaction) -> str:
+    assert message.guild is not None
+    assert message.channel is not None
+    profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+    server = await Server.get_or_create(server_id=message.guild.id)
     channel = await Channel.get_or_none(channel_id=message.channel.id)
-    nextpossible = ""
 
-    try:
-        assert channel is not None
-        lasttime = channel.lastcatches
-        if int(lasttime) == 0:
-            displayedtime = "forever ago"
-        else:
-            displayedtime = f"<t:{int(lasttime)}:R>"
+    lasttime = channel.lastcatches if channel else 0
+    displayedtime = f"<t:{lasttime}:R>" if lasttime else "forever ago"
+    lines = [f"the last cat in this channel was caught {displayedtime}."]
 
+    if channel:
         if not channel.cat:
-            times = [channel.spawn_times_min, channel.spawn_times_max]
-            nextpossible = f"\nthe next cat will spawn between <t:{int(lasttime) + times[0]}:R> and <t:{int(lasttime) + times[1]}:R>"
-    except Exception:
-        displayedtime = "forever ago"
+            lines.append(f"the next cat will spawn between <t:{lasttime + channel.spawn_times_min}:R> and <t:{lasttime + channel.spawn_times_max}:R>")
+        if channel.cat_rains:
+            lines.append(f"cat rain! {channel.cat_rains} {plural('cat', channel.cat_rains)} remaining...")
 
-    if channel and channel.cat_rains:
-        nextpossible += f"\ncat rain! {channel.cat_rains} {plural('cat', channel.cat_rains)} remaining..."
+    if profile.last_catch_channel and profile.last_catch:
+        lines.append(f"your last catch was in <#{profile.last_catch_channel}> <t:{profile.last_catch}:R>")
+    else:
+        lines.append("you haven't caught anything in a while...")
+    if server.anti_double_catch and profile.last_catch + 300 > time.time():
+        lines.append(f"you will be able to catch in other chnanels <t:{profile.last_catch + 300}:R>")
+    if profile.timeout > time.time():
+        lines.append(f"you are currently timed out until <t:{profile.timeout}:R>")
 
-    await message.response.send_message(f"the last cat in this channel was caught {displayedtime}.{nextpossible}")
+    return "\n".join(lines)
 
 
 @bot.tree.command(description="View all the juicy numbers and info behind cat types")
 async def catalogue(message: discord.Interaction):
     assert message.guild is not None
-    embed = discord.Embed(title=f"{get_emoji('staring_cat')} The Catalogue", color=Colors.brown)
+    sums = await _get_pool().fetchrow(
+        "SELECT " + ", ".join(f'SUM("cat_{t}") FILTER (WHERE "cat_{t}" > 0) AS "{t}"' for t in cattypes) + ' FROM "profile" WHERE guild_id = $1;',
+        message.guild.id,
+    )
+    desc = ""
     for cat_type in cattypes:
-        in_server = await Profile.sum(f"cat_{cat_type}", f'guild_id = $1 AND "cat_{cat_type}" > 0', message.guild.id)
-        title = f"{get_emoji(cat_type.lower() + 'cat')} {cat_type}"
-        if in_server == 0 or not in_server:
-            in_server = 0
-            title = f"{get_emoji('mysterycat')} ???"
+        in_server = sums[cat_type] or 0
+        title = f"{get_emoji(cat_type.lower() + 'cat')} {cat_type}" if in_server else f"{get_emoji('mysterycat')} ???"
+        desc += f"**{title}** ({data.type_dict[cat_type] / TOTAL_CAT_WEIGHT * 100:,.2f}%, {CAT_VALUES[cat_type]:,.2f} value) - {in_server:,} in server\n"
 
-        title += f" ({round((data.type_dict[cat_type] / TOTAL_CAT_WEIGHT) * 100, 2)}%)"
-
-        embed.add_field(
-            name=title,
-            value=f"{round(CAT_VALUES[cat_type], 2)} value\n{in_server:,} in this server",
-        )
-
-    await message.response.send_message(embed=embed)
+    view = LayoutView(timeout=1)
+    view.add_item(Container(f"## {get_emoji('staring_cat')} The Catalogue", desc))
+    await message.response.send_message(view=view)
 
 
 async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
     stats = []
     user = await User.get_or_create(user_id=profile.user_id)
+
+    profile_value = 0
+    for i in cattypes:
+        profile_value += CAT_VALUES[i] * profile[f"cat_{i}"]
 
     # catching
     stats.append([get_emoji("staring_cat"), "Catching"])
@@ -4152,8 +4742,15 @@ async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
 
     # catching boosts
     stats.append([get_emoji("prism"), "Prisms & Catnip"])
-    prisms_crafted = await Prism.count("guild_id = $1 AND user_id = $2", profile.guild_id, profile.user_id)
+    prisms_crafted = await Prism.count("guild_id = $1 AND creator = $2", profile.guild_id, profile.user_id)
+    prisms_owned = await Prism.collect_limit(["name"], "guild_id = $1 AND user_id = $2", profile.guild_id, profile.user_id)
+    total_count = await Prism.count("guild_id = $1", profile.guild_id)
+    user_count = len(prisms_owned)
+    profile_value += user_count * PRISM_VALUE
+    global_boost = 0.06 * math.log(2 * total_count + 1)
+    prism_boost = round((global_boost + 0.05 * math.log(2 * user_count + 1)) * 100, 3)
     boosts_done = await Prism.sum("catches_boosted", "guild_id = $1 AND user_id = $2", profile.guild_id, profile.user_id)
+    stats.append(["prism_owned", get_emoji("prism"), f"Prisms owned: {user_count:,} ({prism_boost}%)"])
     stats.append(["prism_crafted", get_emoji("prism"), f"Prisms crafted: {prisms_crafted:,}"])
     stats.append(["boosts_done", get_emoji("prism"), f"Boosts by owned prisms: {boosts_done:,}{star}"])
     stats.append(["boosted_catches", get_emoji("prism"), f"Prism-boosted catches: {profile.boosted_catches:,}{star}"])
@@ -4164,8 +4761,6 @@ async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
 
     # battlepass
     stats.append(["⬆️", "Cattlepass & Voting"])
-    stats.append(["total_votes", get_emoji("topgg"), f"Total votes: {user.total_votes:,}{star}"])
-    stats.append(["current_vote_streak", "🔥", f"Current vote streak: {user.vote_streak} (max {max(user.vote_streak, user.max_vote_streak):,}){star}"])
     seasons_complete = 0
     levels_complete = 0
     max_level = 0
@@ -4205,7 +4800,16 @@ async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
             total_xp += level["xp"]
     current_packs = 0
     for pack in data.pack_data:
-        current_packs += profile[f"pack_{pack['name'].lower()}"]
+        amount = profile[f"pack_{pack['name'].lower()}"]
+        current_packs += amount
+        profile_value += amount * pack["totalvalue"]
+    try:
+        needed_xp = config.battle["seasons"][str(profile.season)][profile.battlepass]["xp"]
+    except (KeyError, IndexError):
+        needed_xp = 2000
+    stats.append(["bp_current", "⬆️", f"Cattlepass Level {profile.battlepass} ({profile.progress}/{needed_xp} XP)"])
+    stats.append(["total_votes", get_emoji("topgg"), f"Total votes: {user.total_votes:,}{star}"])
+    stats.append(["current_vote_streak", "🔥", f"Current vote streak: {user.vote_streak} (max {max(user.vote_streak, user.max_vote_streak):,}){star}"])
     stats.append(["quests_completed", "✅", f"Quests completed: {profile.quests_completed:,}{star}"])
     stats.append(["seasons_completed", "🏅", f"Cattlepass seasons completed: {seasons_complete:,}"])
     stats.append(["levels_completed", "✅", f"Cattlepass levels completed: {levels_complete:,}"])
@@ -4221,26 +4825,27 @@ async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
     stats.append(["rain_minutes_bought", "☔", f"Rain minutes bought: {user.rain_minutes_bought:,}"])
     stats.append(["cats_caught_during_rains", "☔", f"Cats caught during rains: {profile.rain_participations:,}{star}"])
     stats.append(["rain_minutes_started", "☔", f"Rain minutes started: {profile.rain_minutes_started:,}{star}"])
+    stats.append(["rain_thanks", "💖", f"Rain thanks received: {profile.rain_thanks:,}"])
     stats.append(["cats_blessed", "🌠", f"Cats blessed: {user.cats_blessed:,}"])
 
     # misc
+    stats.append(["❓", "Misc"])
     if profile.rarest_fish.strip():
         rarest_fish = f"{get_emoji(profile.rarest_fish.lower() + 'fish')} {profile.rarest_fish}"
     else:
         rarest_fish = "N/A"
-    stats.append(["❓", "Misc"])
-    portfolio_value, _ = await compute_portfolio(profile)
+    stats.append(["profile_value", "🧮", f"Profile Value: {round(profile_value):,}"])
     if profile.ttt_played != 0:
         stats.append(
             ["ttc_win_rate", "⭕", f"Tic Tac Toe wins: {profile.ttt_won:,} (winrate: {(profile.ttt_won + profile.ttt_draws) / profile.ttt_played * 100:.2f}%)"]
         )
     else:
         stats.append(["ttc_win_rate", "⭕", "Tic Tac Toe wins: 0 (winrate: 0%)"])
-    stats.append(["casino_spins", "🎰", f"Casino spins: {profile.gambles:,}"])
+    stats.append(["blackcat", "🃏", f"Blackcat games: {profile.blackjacks:,}, wins: {profile.blackjack_wins:,}"])
     stats.append(["slot_spins", "🎰", f"Slot spins: {profile.slot_spins:,}, wins: {profile.slot_wins:,}, big wins: {profile.slot_big_wins:,}"])
     stats.append(["roulette_spins", "💰", f"Roulette spins: {profile.roulette_spins:,}, wins: {profile.roulette_wins:,}"])
-    stats.append(["portfolio_value", "🪙", f"Portfolio value: {int(portfolio_value):,}"])
     stats.append(["cookies", "🍪", f"Cookies clicked: {profile.cookies:,}"])
+    stats.append(["coffees", "☕", f"Coffees brewed: {profile.coffees:,}"])
     stats.append(["catfishing", "🎣", f"Fish caught: {profile.fish_caught:,}, rarest: {rarest_fish}"])
     stats.append(["pig_high_score", "🎲", f"Pig high score: {profile.best_pig_score:,}"])
     stats.append(["cats_gifted", "🎁", f"Cats gifted: {profile.cats_gifted:,}{star}"])
@@ -4254,81 +4859,88 @@ async def gen_stats(profile: Profile, star: str) -> list[list[str]]:
 
 @bot.tree.command(name="stats", description="View some advanced stats")
 @discord.app_commands.rename(person_id="user")
-@discord.app_commands.describe(person_id="Person to view the stats of!")
-async def stats_command(message: discord.Interaction, person_id: discord.User | discord.Member | None = None):
+@discord.app_commands.describe(person_id="Person to view the stats of!", page="No description defnied.")  # sic
+async def stats_command(
+    message: discord.Interaction,
+    person_id: discord.User | discord.Member | None = None,
+    page: Literal["Catching", "Prisms & Catnip", "Cattlepass & Voting", "Rains & Blessings", "Misc"] | None = None,
+):
     if not person_id:
         person_id = message.user
-    assert message.guild is not None
-    profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-    star = "*" if not profile.new_user else ""
+    if not page:
+        page = "Catching"
 
-    stats = await gen_stats(profile, star)
-    embedVar = discord.Embed(
-        title=f"{person_id.name}'s Stats",
-        color=Colors.brown,
-    )
+    async def gen_page(person: discord.User | discord.Member, page: str) -> LayoutView:
+        assert message.guild is not None
+        profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=person.id)
+        star = "*" if not profile.new_user else ""
 
-    current_category = None
-    current_lines = []
+        stats = await gen_stats(profile, star)
 
-    for stat in stats:
-        if len(stat) == 2:
-            # remove prev cat
-            if current_category:
-                embedVar.add_field(name=current_category, value="\n".join(current_lines), inline=True)
+        async def change_page(interaction: discord.Interaction) -> None:
+            view = await gen_page(person, page_select.values[0])
+            await interaction.response.edit_message(view=view)
 
-            # start new cat
-            current_category = f"{stat[0]} {stat[1]}"
-            current_lines = []
+        async def change_user(interaction: discord.Interaction) -> None:
+            view = await gen_page(user_select.values[0], page)
+            await interaction.response.edit_message(view=view)
 
-        elif len(stat) == 3:
-            current_lines.append(stat[2])
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        user_select = discord.ui.UserSelect(placeholder="Filter by user...", min_values=1, max_values=1, default_values=[person])
+        user_select.callback = change_user
+        page_options = [discord.SelectOption(label=i[1], emoji=i[0], default=page == i[1]) for i in stats if len(i) == 2]
+        page_select = discord.ui.Select(placeholder="Choose Page", min_values=1, max_values=1, options=page_options)
+        page_select.callback = change_page
 
-    # add last cat
-    if current_category:
-        embedVar.add_field(name=current_category, value="\n".join(current_lines), inline=True)
+        track = False
+        lines = []
 
-    if star:
-        embedVar.set_footer(text="* this stat is only tracked since February 2025")
-    if person_id == bot.user:
-        embedVar.set_footer(text="dont believe the lies i every stat maxxed")
+        for stat in stats:
+            if len(stat) == 2:
+                track = stat[1] == page
+            elif len(stat) == 3 and track:
+                lines.append(stat[1] + " " + stat[2])
 
-    await message.response.send_message(embed=embedVar)
+        embedVar = Container(
+            ActionRow(user_select),
+            ActionRow(page_select),
+            "\n".join(lines),
+        )
+
+        if person == bot.user:
+            embedVar.add_item(TextDisplay("-# dont believe the lies i every stat maxxed"))
+        elif star:
+            embedVar.add_item(TextDisplay("-# \\*this stat is only tracked since February 2025"))
+
+        view.add_item(embedVar)
+        return view
+
+    await message.response.send_message(view=await gen_page(person_id, page))
+
+
+def get_highlights(person: Profile, stats: list[list[str]]) -> list[str]:
+    assert bot.user is not None
+
+    def find_stat(key: str) -> list[str] | None:
+        return next((stat for stat in stats if stat[0] == key), None)
+
+    things = []
+    defaults = ["time_records", "bp_current", "profile_value"]
+    for num, stat in enumerate([person.highlighted_stat, person.highlighted_stat_two, person.highlighted_stat_three]):
+        if person.user_id == bot.user.id and num == 0:
+            things.append("😎 Style points: 1000")
+            continue
+        highlighted_stat = find_stat(stat) or find_stat(defaults[num])
+        assert highlighted_stat is not None
+        things.append(f"{highlighted_stat[1]} {highlighted_stat[2]}")
+    return things
 
 
 async def gen_inventory(
-    guild_id: int,
-    inv_user: discord.abc.User | discord.Object,
-    me_msg: discord.Interaction | None = None,
-    run_debt_cutscene: bool = True,
+    guild_id: int, inv_user: discord.User | discord.Member, me_msg: discord.Interaction | None = None
 ) -> tuple[discord.ui.Container, list[str]]:
     person = await Profile.get_or_create(guild_id=guild_id, user_id=inv_user.id)
     user = await User.get_or_create(user_id=inv_user.id)
-
-    # around here we count aches
-    unlocked, minus_achs, minus_achs_count = count_achievements(person)
-    total_achs = len(ach_list) - minus_achs_count
-    minus_achs = "" if minus_achs == 0 else f" + {minus_achs}"
-
-    def prism_short_name(name):
-        if " " not in name:
-            return name
-        parts = name.split(" ")
-        second_part = data.prism_names_end.index(" " + parts[-1]) + 1
-        return f"{parts[0]} {second_part}"
-
-    # count prism stuff
-    prisms = await Prism.collect_limit(["name"], "guild_id = $1 AND user_id = $2", guild_id, inv_user.id)
-    total_count = await Prism.count("guild_id = $1", guild_id)
-    user_count = len(prisms)
-    global_boost = 0.06 * math.log(2 * total_count + 1)
-    prism_boost = round((global_boost + 0.05 * math.log(2 * user_count + 1)) * 100, 3)
-    if len(prisms) == 0:
-        prism_list = "No Prisms"
-    elif len(prisms) == 1:
-        prism_list = f"1 Prism: {prisms[0].name}"
-    else:
-        prism_list = f"{len(prisms)} Prisms: {prism_short_name(prisms[0].name)}, {prism_short_name(prisms[1].name)}" + ("..." if len(prisms) > 2 else "")
 
     emoji_prefix = str(user.emoji) + " " if user.emoji else ""
 
@@ -4338,30 +4950,22 @@ async def gen_inventory(
         color = "#6E593C"
 
     await refresh_quests(person)
-    try:
-        needed_xp = config.battle["seasons"][str(person.season)][person.battlepass]["xp"]
-    except Exception:
-        needed_xp = 2000
 
-    stats = await gen_stats(person, "")
-    highlighted_stat = None
-    for stat in stats:
-        if stat[0] == person.highlighted_stat:
-            highlighted_stat = stat
-            break
-    if not highlighted_stat:
-        for stat in stats:
-            if stat[0] == "time_records":
-                highlighted_stat = stat
-                break
-    if inv_user == bot.user:
-        highlighted_stat = ["style_points", "😎", "Style points: 1000"]
-    assert highlighted_stat is not None
+    things = get_highlights(person, await gen_stats(person, ""))
+
+    # around here we count aches
+    unlocked, total = count_achievements(person)
+    highlighted_ach = person.highlighted_ach.strip() if person.highlighted_ach else None
+    if highlighted_ach and highlighted_ach in ach_list and person[highlighted_ach] and ach_list[highlighted_ach]["parent"] not in data.muted_ach_categories:
+        # highlighted ach
+        things.append(f"{get_emoji('ach')} **{ach_list[highlighted_ach]['title']}** ({unlocked}/{total})")
+    else:
+        # no highlighted ach
+        things.append(f"{get_emoji('ach')} Achievements: {unlocked}/{total}")
 
     debt = any(person[f"cat_{i}"] < 0 for i in cattypes)
     give_collector = all(person[f"cat_{i}"] > 0 for i in cattypes)
     total = 0
-    valuenum = 0
 
     # for every cat
     cat_elements = []
@@ -4371,23 +4975,38 @@ async def gen_inventory(
         if cat_num == 0:
             continue
         total += cat_num
-        valuenum += CAT_VALUES[i] * cat_num
         cat_elements.append(f"{icon} **{i}** {cat_num:,}")
 
-    if user.custom and hasattr(inv_user, "name"):
-        icon = get_emoji(str(user.user_id) + "cat")
-        cat_elements.append(f"{icon} **{user.custom}** {user.custom_num:,}")
+    if user.custom:
+        key = str(user.user_id) + "cat"
+        if key in emojis:
+            icon = get_emoji(key)
+        else:
+            # restore emoji
+            icon = None
+            try:
+                async with aiohttp.ClientSession() as session, session.get(user.custom_image) as response:
+                    icon = str(await bot.create_application_emoji(name=key, image=await response.read()))
+                    emojis[key] = icon
+                async with await anyio.open_file("config/emojis_cache.json", "w", encoding="utf-8") as f:
+                    await f.write(json.dumps(emojis))
+            except Exception:
+                pass
+        if icon:
+            cat_elements.append(f"{icon} **{user.custom}** {user.custom_num:,}")
 
     if len(cat_elements) == 0:
         cat_desc = f"u hav no cats {get_emoji('cat_cry')}"
     elif len(cat_elements) <= 10 or not person.compact_inventory:
         cat_desc = "\n".join(cat_elements)
     else:
+        # second column render
         cat_desc = ""
         mid = (len(cat_elements) + 1) // 2
         odds, evens = cat_elements[:mid], cat_elements[mid:]
 
         def closest_sum(increase):
+            # yes this works by using whitespace chracters
             shift_values = {"　": 32, " ": 18, " ": 16, " ": 10, " ": 8, " ": 7, " ": 6, " ": 5, " ": 2}
             nums = list(shift_values.values())
             num_to_key = {v: k for k, v in shift_values.items()}
@@ -4439,21 +5058,28 @@ async def gen_inventory(
                 break
             cat_desc += "\n" + elem + closest_sum(goal - lens[elem]) + even
 
-    if me_msg and (len(data.news_list) > len(user.news_state.strip()) or user.news_state.strip()[last_active_article] == "0"):
-        has_news = "You have unread news! /news"
-    else:
-        has_news = None
+    # compose final line
+    count_segments = []
+    if total != 0:
+        # cats
+        count_segments.append(f"{get_emoji('nicecat')} {total:,}")
+    if (pack_count := sum([person[f"pack_{pack['name'].lower()}"] for pack in data.pack_data])) != 0:
+        # packs
+        count_segments.append(f"{get_emoji('goldpack')} {pack_count:,}")
+    if user.rain_minutes != 0 or person.rain_minutes != 0:
+        # rain
+        bonus_amount = "" if person.rain_minutes == 0 else f"+{person.rain_minutes:,}"
+        count_segments.append(f"☔ {user.rain_minutes:,}{bonus_amount}")
+    if (prism_count := await Prism.count("guild_id = $1 AND user_id = $2", guild_id, inv_user.id)) != 0:
+        # prisms
+        count_segments.append(f"{get_emoji('prism')} {prism_count:,}")
+    if not count_segments:
+        count_segments.append("*This profile is empty.*")
 
-    things = f"""{highlighted_stat[1]} {highlighted_stat[2]}
-{get_emoji("ach")} Achievements: {unlocked}/{total_achs}{minus_achs}
-⬆️ Cattlepass Level {person.battlepass} ({person.progress}/{needed_xp} XP)
-{get_emoji("staring_cat")} Cats: {total:,}, Value: {round(valuenum):,}
-{get_emoji("prism")} {prism_list} ({prism_boost}%)"""
+    things.append(", ".join(count_segments))
+    things = "\n".join(things)
 
-    if isinstance(inv_user, discord.abc.User):
-        uname = inv_user.name
-    else:
-        uname = "Cat Bot User"
+    uname = inv_user.name
     username = f"## {emoji_prefix}{uname.replace('_', r'\_')}"
 
     badges = ""
@@ -4461,25 +5087,30 @@ async def gen_inventory(
         if user[badge]:
             badges += f"{get_emoji(badge)} "
 
-    if not badges:
-        badges = None
-    else:
-        badges = f"### {badges}"
+    badges = f"### {badges}" if badges else None
 
-    if user.image.startswith("https://cdn.discordapp.com/attachments/") and isinstance(inv_user, discord.abc.User):
+    row = None
+    if me_msg:
+        stats_button = Button(label="Stats")
+        stats_button.callback = as_button_callback(stats_command.callback)
+        lb_button = Button(label="Leaderboards")
+        lb_button.callback = as_button_callback(leaderboards.callback)
+        row = ActionRow(stats_button, lb_button)
+
+    if "discordapp" in user.image:
         embedVar = Container(
-            has_news,
             Section(username, badges, things, Thumbnail(user.image)),
             cat_desc,
+            row,
             accent_color=discord.Colour.from_str(color),
         )
     else:
         embedVar = Container(
-            has_news,
             username,
             badges,
             things,
             cat_desc,
+            row,
             accent_color=discord.Colour.from_str(color),
         )
 
@@ -4501,11 +5132,11 @@ async def gen_inventory(
         if total >= 10000:
             give_achs.append("fourth")
 
-        if unlocked >= 15:
-            give_achs.append("achiever")
-
-        if debt and run_debt_cutscene:
+        if debt:
             bot.loop.create_task(debt_cutscene(me_msg, person))
+
+    user.last_inventory_view = int(time.time())
+    bot.loop.create_task(user.save())
 
     return embedVar, give_achs
 
@@ -4515,8 +5146,11 @@ async def gen_inventory(
 @discord.app_commands.describe(person_id="Person to view the inventory of!")
 async def inventory(message: discord.Interaction, person_id: discord.User | discord.Member | None = None):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     if not person_id:
         person_id = message.user
+    assert isinstance(person_id, discord.User | discord.Member)
     person = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
     user = await User.get_or_create(user_id=message.user.id)
     view_user = await User.get_or_create(user_id=person_id.id)
@@ -4525,6 +5159,7 @@ async def inventory(message: discord.Interaction, person_id: discord.User | disc
     async def confirm_report(interaction: discord.Interaction) -> None:
         try:
             ch = bot.get_partial_messageable(config.REPORT_CHANNEL_ID)
+            assert isinstance(person_id, discord.User | discord.Member)
             await ch.send(f"⚠️ {person_id.id} has been reported.")
         except Exception:
             pass
@@ -4532,6 +5167,7 @@ async def inventory(message: discord.Interaction, person_id: discord.User | disc
 
     async def report_profile(interaction: discord.Interaction) -> None:
         assert bot.user is not None
+        assert isinstance(person_id, discord.User | discord.Member)
         if person_id.id == bot.user.id:
             await interaction.response.send_message("do you really hate me that much", ephemeral=True)
             return
@@ -4543,122 +5179,172 @@ async def inventory(message: discord.Interaction, person_id: discord.User | disc
             f"⚠️ Are you sure you want to report {person_id} for having an inappropriate inventory image / custom cat?", view=view, ephemeral=True
         )
 
-    async def edit_profile(interaction: discord.Interaction) -> None:
+    async def edit_profile(interaction: discord.Interaction, edit: bool | None = None) -> None:
+        assert isinstance(person_id, discord.User | discord.Member)
         if interaction.user.id != person_id.id:
             await do_funny(interaction)
             return
 
-        def stat_select(category) -> discord.ui.Select:
-            options = [discord.SelectOption(emoji="⬅️", label="Back", value="back")]
-            track = False
-            for stat in stats:
-                if len(stat) == 2:
-                    track = bool(stat[1] == category)
-                if len(stat) == 3 and track:
-                    options.append(discord.SelectOption(value=stat[0], emoji=stat[1], label=stat[2]))
+        column = ""
 
-            select = discord.ui.Select(placeholder="Edit highlighted stat... (2/2)", options=options)
+        def stat_select(category) -> None:
+            if "ach" in column:
+                ach_ids = get_category_achs(category)
+                options = [
+                    discord.SelectOption(
+                        value=key,
+                        emoji=get_emoji("ach"),
+                        label=ach["title"],
+                    )
+                    for key, ach in ach_list.items()
+                    if key in ach_ids
+                ]
+            else:
+                options = []
+                track = False
+                for stat in stats:
+                    if len(stat) == 2:
+                        track = bool(stat[1] == category)
+                    if len(stat) == 3 and track:
+                        options.append(discord.SelectOption(value=stat[0], emoji=stat[1], label=stat[2]))
+
+            options.insert(0, discord.SelectOption(emoji="⬅️", label="Back", value="back"))
 
             async def select_callback(interaction: discord.Interaction) -> None:
                 if select.values[0] == "back":
-                    view = View(timeout=VIEW_TIMEOUT)
-                    view.add_item(category_select())
+                    category_select()
                     await interaction.response.edit_message(view=view)
                 else:
                     # update the stat
-                    person.highlighted_stat = select.values[0]
+                    person[column] = select.values[0]
                     await person.save()
-                    await interaction.response.edit_message(content="Highlighted stat updated!", embed=None, view=None)
+                    await edit_profile(interaction, True)
 
+            select.options = options
+            select.placeholder = "Edit highlights... (3/3)"
             select.callback = select_callback
-            return select
 
-        def category_select() -> discord.ui.Select:
-            options = []
-            for stat in stats:
-                if len(stat) != 2:
-                    continue
-                options.append(discord.SelectOption(emoji=stat[0], label=stat[1], value=stat[1]))
+        def category_select() -> None:
+            if "ach" in column:
+                options = [discord.SelectOption(emoji=get_emoji(v), label=k) for k, v in data.ach_categories.items() if k not in data.muted_ach_categories]
+                options.insert(0, discord.SelectOption(label="None", emoji="❌", description="No featured achievement."))
+            else:
+                options = [discord.SelectOption(emoji=stat[0], label=stat[1]) for stat in stats if len(stat) == 2]
 
-            select = discord.ui.Select(placeholder="Edit highlighted stat... (1/2)", options=options)
+            options.insert(0, discord.SelectOption(emoji="⬅️", label="Back", value="back"))
 
             async def select_callback(interaction: discord.Interaction) -> None:
-                view = View(timeout=VIEW_TIMEOUT)
-                view.add_item(stat_select(select.values[0]))
+                if select.values[0] == "back":
+                    line_select()
+                    await interaction.response.edit_message(view=view)
+                    return
+                if select.values[0] == "None":
+                    person.highlighted_ach = ""
+                    await person.save()
+                    await edit_profile(interaction, True)
+                    return
+                stat_select(select.values[0])
                 await interaction.response.edit_message(view=view)
 
+            select.options = options
+            select.placeholder = "Edit highlights... (2/3)"
             select.callback = select_callback
-            return select
+
+        def line_select() -> None:
+            options = []
+            mappings = ["highlighted_stat", "highlighted_stat_two", "highlighted_stat_three"]
+            for num, (col, stat) in enumerate(zip(mappings, highlights)):
+                emoji = stat.split(" ")[0]
+                rest = stat.removeprefix(emoji + " ")
+                options.append(discord.SelectOption(emoji=emoji, label=rest, description=f"Line {num + 1}", value=col))
+
+            options.append(
+                discord.SelectOption(
+                    emoji=get_emoji("ach"),
+                    label="Achievement" if highlighted_ach_title == "None" else highlighted_ach_title,
+                    description="Choose an unlocked achievement to highlight",
+                    value="highlighted_ach",
+                )
+            )
+
+            async def select_callback(interaction: discord.Interaction) -> None:
+                nonlocal column
+                column = select.values[0]
+                category_select()
+                await interaction.response.edit_message(view=view)
+
+            select.options = options
+            select.placeholder = "Edit highlights... (1/3)"
+            select.callback = select_callback
 
         async def toggle_compact_inventory(interaction: discord.Interaction) -> None:
             person.compact_inventory = not person.compact_inventory
             await person.save()
-            await interaction.response.edit_message(
-                content=f"Compact inventory is now {'enabled' if person.compact_inventory else 'disabled'}.", embed=None, view=None
-            )
+            await edit_profile(interaction, True)
 
-        highlighted_stat = None
-        for stat in stats:
-            if stat[0] == person.highlighted_stat:
-                highlighted_stat = stat
-                break
-        if not highlighted_stat:
-            for stat in stats:
-                if stat[0] == "time_records":
-                    highlighted_stat = stat
-                    break
-        assert highlighted_stat is not None
+        highlights = get_highlights(person, stats)
+        highlighted_ach = person.highlighted_ach.strip() if person.highlighted_ach else None
+        if not highlighted_ach or highlighted_ach not in ach_list or ach_list[highlighted_ach]["parent"] in data.muted_ach_categories:
+            highlighted_ach_title = "None"
+        else:
+            highlighted_ach_title = ach_list[highlighted_ach]["title"]
 
-        view = View(timeout=VIEW_TIMEOUT)
-        button = Button(style=discord.ButtonStyle.blurple, label="Toggle Compact Inventory")
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        button = Button(style=discord.ButtonStyle.blurple, label="Compact Inventory", emoji="✅" if person.compact_inventory else "❌")
         button.callback = toggle_compact_inventory
-        view.add_item(button)
-        view.add_item(category_select())
 
+        highlights_section = f"""__Highlights__
+{"\n".join(highlights)}
+{get_emoji("ach")} {highlighted_ach_title}"""
+
+        select = discord.ui.Select()
+        line_select()
+
+        elements = [f"## {(user.emoji + ' ') if user.emoji else ''}Edit Profile"]
+        custom_cat = "*Not set*"
+        if user.custom:
+            key = str(user.user_id) + "cat"
+            if key in emojis:
+                custom_cat = f"{get_emoji(key)} **{user.custom}** {user.custom_num:,}"
         if user.premium:
-            if not user.color:
-                user.color = "#6E593C"
-            description = f"""👑 __Supporter Settings__
-Global, change with `/editprofile`.
+            elements.append(f"""👑 __Supporter Settings__
+Global, change with `/supporter` commands.
 **Color**: {user.color.lower() if user.color.upper() not in ["", "#6E593C"] else "Default"}
 **Emoji**: {user.emoji if user.emoji else "None"}
-**Image**: {"Yes" if user.image.startswith("https://cdn.discordapp.com/attachments/") else "No"}
-
-__Highlighted Stat__
-{highlighted_stat[1]} {highlighted_stat[2]}
-
-__Compact Inventory__
-{"✅ True" if person.compact_inventory else "❌ False"}"""
-
-            embed = discord.Embed(
-                title=f"{(user.emoji + ' ') if user.emoji else ''}Edit Profile", description=description, color=discord.Colour.from_str(user.color)
-            )
-            if user.image.startswith("https://cdn.discordapp.com/attachments/"):
-                embed.set_thumbnail(url=user.image)
-
+**Image**: {"Yes" if "/attachments" in user.image else "No"}
+**Custom Cat**: {custom_cat}""")
         else:
-            description = f"""👑 __Supporter Settings__
+            elements.append("""👑 __Supporter Settings__
 Global, buy anything from [the store](https://catbot.shop) to unlock.
 👑 **Color**
 👑 **Emoji**
 👑 **Image**
+👑 **Custom Cat**""")
 
-__Highlighted Stat__
-{highlighted_stat[1]} {highlighted_stat[2]}"""
+        embed = Container(
+            *(elements if "discordapp" not in user.image else [Section(*elements, Thumbnail(user.image))]),
+            highlights_section,
+            select,
+            "===",
+            ActionRow(button),
+            accent_color=discord.Colour.from_str(user.color) if user.color else Colors.brown,
+        )
+        view.add_item(embed)
 
-            embed = discord.Embed(title="Edit Profile", description=description, color=Colors.brown)
+        if not edit:
+            await interaction.response.send_message(view=view, ephemeral=True)
+        else:
+            await interaction.response.edit_message(view=view)
 
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    async def render_inventory(interaction: discord.Interaction, first: bool = False) -> None:
+    async def render_inventory(interaction: discord.Interaction) -> None:
         assert message.guild is not None
-        if interaction.user.id != message.user.id:
-            await do_funny(interaction)
-            return
+        assert isinstance(person_id, discord.User | discord.Member)
+        embed_view, give_achs = await gen_inventory(message.guild.id, person_id, interaction if person_id == message.user else None)
 
-        embed_view, give_achs = await gen_inventory(message.guild.id, person_id, message if person_id == message.user else None, run_debt_cutscene=first)
-        embed_view.add_item(TextDisplay(f"-# {rain_shill}"))
         view = LayoutView(timeout=VIEW_TIMEOUT)
+        if person_id == message.user:
+            view.add_item(await nav_row(person, "🎒"))
+            view.add_item(await inventory_row(person, "nicecat"))
         view.add_item(embed_view)
 
         refresh_btn = Button(emoji="🔄", label="Refresh", style=ButtonStyle.blurple)
@@ -4669,55 +5355,49 @@ __Highlighted Stat__
             btn = Button(emoji="📝", label="Edit", style=ButtonStyle.blurple)
             btn.callback = edit_profile
             buttons.append(btn)
-        elif config.REPORT_CHANNEL_ID and (view_user.image.startswith("https://cdn.discordapp.com/attachments/") or view_user.custom):
+        elif config.REPORT_CHANNEL_ID and ("discordapp" in view_user.image or view_user.custom):
             btn = Button(emoji="⚠️", label="Report")
             btn.callback = report_profile
             buttons.append(btn)
 
         view.add_item(ActionRow(*buttons))
 
-        if first:
-            await interaction.response.send_message(view=view)
-        else:
-            await interaction.response.edit_message(view=view)
+        await send_or_edit(interaction, view=view)
 
-        for ach in give_achs:
-            await achemb(interaction, ach, "followup")
+        if interaction.user.id == message.user.id:
+            for ach in give_achs:
+                await achemb(interaction, ach, "followup")
 
-    await render_inventory(message, True)
+    await render_inventory(message)
 
     if user.tutorial_state == 4:
         user.tutorial_state = 5
         await user.save()
         await message.followup.send(view=await get_tutorial_view(message.user.id), ephemeral=True)
+    elif not person.aura_tutorial_seen and any(a != " " for a in person.cat_auras):
+        await message.followup.send(
+            f"""{get_emoji("nicecat_r")} __You unlocked a Cat Aura!__
+Your cats gain cosmetic auras once you collect a bunch of them, to be specific:
+- {get_emoji("yellow")} Yellow aura: have atleast 2% of all cats of that type in the server
+- {get_emoji("cyan")} Cyan aura: atleast 4% of cats of type
+- {get_emoji("pink")} Pink aura: atleast 7% of cats of type
+- {get_emoji("red")} Red aura: have the most of that cat out of anyone in the server
+- {get_emoji("rainbow")} Rainbow aura: *very* small chance to unlock when catching that cat
+For example, if there is a total of 100,000 Fine cats in your server, you will need to own atleast 2,000 for Yellow, 4,000 for Cyan, and 7,000 for Pink auras.
+""",
+            ephemeral=True,
+        )
+        person.aura_tutorial_seen = True
+        await person.save()
 
 
-@bot.tree.command(description="Browse inventories of completely random Cat Bot users")
-async def randomizer(message: discord.Interaction):
-    async def gen_random_inventory(interaction: discord.Interaction, first: bool = False) -> None:
-        view = LayoutView(timeout=VIEW_TIMEOUT)
-
-        if result := await _get_pool().fetchrow("SELECT user_id, guild_id FROM profile TABLESAMPLE BERNOULLI (1) LIMIT 1;"):
-            embedVar, _ = await gen_inventory(
-                result["guild_id"],
-                discord.Object(result["user_id"], type=discord.User),
-                None,
-            )
-            view.add_item(embedVar)
-        else:
-            view.add_item(TextDisplay("uhhh"))
-
-        button = Button(label="Reroll", emoji="🔄", style=discord.ButtonStyle.primary)
-        button.callback = gen_random_inventory
-        view.add_item(ActionRow(button))
-
-        if first:
-            await interaction.response.send_message(view=view)
-        else:
-            await interaction.response.edit_message(view=view)
-
-    await gen_random_inventory(message, first=True)
-    await achemb(message, "randomizer2", "followup")
+@bot.tree.command(description="Get a link which embeds to your Cat Bot profile in any server!")
+async def shareprofile(message: discord.Interaction):
+    assert message.guild is not None
+    profile = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
+    profile.sharing_enabled = True
+    await profile.save()
+    await message.response.send_message(f"https://catbot.link/{profile.id}", ephemeral=True)
 
 
 async def rain_recovery_loop(channel: Channel) -> None:
@@ -4733,9 +5413,42 @@ async def rain_recovery_loop(channel: Channel) -> None:
             await channel.save()
 
 
+def build_rain_summary_view(text: str, starter_id: int, guild_id: int, thankable: bool) -> LayoutView:
+    view = LayoutView(timeout=VIEW_TIMEOUT if thankable else 1)
+    view.add_item(TextDisplay(text))
+    if not thankable:
+        return view
+
+    thanked: set[int] = set()
+    button = Button(label="Thanks! (0)", style=ButtonStyle.blurple, emoji="💖")
+
+    async def thank(interaction: discord.Interaction) -> None:
+        if starter_id and interaction.user.id == starter_id:
+            await interaction.response.send_message("you can't thank yourself!", ephemeral=True)
+            return
+        if interaction.user.id in thanked:
+            await interaction.response.send_message("you already said thanks!", ephemeral=True)
+            return
+        thanked.add(interaction.user.id)
+        button.label = f"Thanks! ({len(thanked)})"
+        await interaction.response.edit_message(view=view)
+
+        if not starter_id:
+            return
+        try:
+            u = await Profile.get_or_create(user_id=starter_id, guild_id=guild_id)
+            u.rain_thanks += 1
+            await u.save()
+        except Exception:
+            pass
+
+    button.callback = thank
+    view.add_item(ActionRow(button))
+    return view
+
+
 async def rain_end(message: discord.Message, channel: Channel, force_summary: dict) -> None:
     assert isinstance(message.channel, GuildMessageable)
-    assert message.guild is not None
     try:
         for _ in range(3):
             await message.channel.send("# :bangbang: cat rain has ended")
@@ -4743,40 +5456,38 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
     except Exception:
         pass
 
+    guild = await bot.fetch_guild(get_guild_id(message))
+
     lock_success = False
     unlock_info = None
     if not isinstance(message.channel, discord.Thread):
         try:
-            guild = await bot.fetch_guild(message.guild.id)
+            assert bot.user is not None
             api_channel = await guild.fetch_channel(message.channel.id)
+            me = await guild.fetch_member(bot.user.id)
+            default_role = await guild.fetch_role(guild.id)
 
             assert not isinstance(api_channel, discord.Thread)
-            me_overwrites = api_channel.overwrites_for(message.guild.me)
-            me_overwrites.send_messages = True
-
-            everyone_overwrites = api_channel.overwrites_for(guild.default_role)
-            current_perm = everyone_overwrites.send_messages
-            everyone_overwrites.send_messages = False
+            current_perm = api_channel.overwrites_for(bot.user).send_messages
 
             await asyncio.gather(
-                api_channel.set_permissions(guild.default_role, overwrite=everyone_overwrites),
-                api_channel.set_permissions(message.guild.me, overwrite=me_overwrites),
+                api_channel.set_permissions(default_role, send_messages=False),
+                api_channel.set_permissions(me, send_messages=True),
             )
 
             lock_success = True
-            unlock_info = (api_channel, guild.default_role, everyone_overwrites, current_perm)
+            unlock_info = (api_channel, default_role, current_perm)
         except Exception:
             pass
 
     def schedule_unlock(delay: float) -> None:
         if unlock_info is None:
             return
-        api_channel, default_role, everyone_overwrites, current_perm = unlock_info
+        api_channel, default_role, current_perm = unlock_info
 
         async def wait_and_unlock():
             await asyncio.sleep(delay)
-            everyone_overwrites.send_messages = current_perm
-            await api_channel.set_permissions(default_role, overwrite=everyone_overwrites)
+            await api_channel.set_permissions(default_role, send_messages=current_perm)
 
         bot.loop.create_task(wait_and_unlock())
 
@@ -4789,7 +5500,7 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
             rain_server = config.cat_cought_rain[channel.channel_id]
 
         pack_names = ["Wooden", "Stone", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Celestial"]
-        pack_yeah = {"Wooden": 1, "Stone": 0.9, "Bronze": 0.8, "Silver": 0.7, "Gold": 0.6, "Platinum": 0.5, "Diamond": 0.4, "Celestial": 0.3}
+        thing_values = CAT_VALUES | {p["name"]: p["totalvalue"] for p in data.pack_data if p["name"] in pack_names}
         rain_packs = []
         rain_cats = []
 
@@ -4821,34 +5532,35 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
 
         schedule_unlock(max(10, len(reverse_mapping) * 2))
 
+        starter_id = config.rain_starter.get(channel.channel_id, 0)
         evil_types = []
         epic_fail = False
-        thingtypes = cattypes + pack_names
+        thingtypes = sorted(cattypes + pack_names, key=lambda t: thing_values[t])
         for cat_type in thingtypes:
             part_one = "## Rain Summary\n"
 
             for user_id, cat_types in sorted(reverse_mapping.items(), key=lambda item: len(item[1]), reverse=True):
                 uid = "".join(ch for ch in str(user_id) if ch.isdigit())
-                profile = await Profile.get_or_create(user_id=int(uid), guild_id=message.guild.id)
+                profile = await Profile.get_or_create(user_id=int(uid), guild_id=guild.id)
                 aura_suffixes = {cattypes[k]: v.strip() for k, v in enumerate(profile.cat_auras)}
                 show_cats = ""
                 shortened_types = False
-                dictdict = data.type_dict | pack_yeah
-                cat_types.sort(reverse=True, key=lambda x: dictdict[x])
+                cat_types.sort(key=lambda x: thing_values[x])
                 pack_amount = 0
                 for cat_type_two in cat_types:
+                    if cat_type_two in pack_names:
+                        pack_amount += 1
                     if cat_type_two in evil_types:
                         shortened_types = True
                         continue
-                    if cat_type_two in pack_names:
-                        pack_amount += 1
                     show_cats += funny_emojis[cat_type_two + aura_suffixes.get(cat_type_two, "")]
                 if show_cats != "":
                     if shortened_types:
                         show_cats = ": ..." + show_cats
                     else:
                         show_cats = ": " + show_cats
-                if str(config.rain_starter[channel.channel_id]) in str(user_id):
+                starter = str(config.rain_starter[channel.channel_id]).strip()
+                if len(starter) > 10 and starter in str(user_id).strip():
                     part_one += "☔ "
                 disambig = f"({len(cat_types)})"
                 if pack_amount:
@@ -4867,8 +5579,8 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
 
             if epic_fail:
                 part_two = ""
-                for cat_type in thingtypes:
-                    if cat_type not in rain_server:
+                for cat_type in cattypes + pack_names:
+                    if cat_type not in rain_server or len(rain_server[cat_type]) == 0:
                         continue
                     if len(rain_server[cat_type]) > 5:
                         part_two += f"{funny_emojis[cat_type]} *{len(rain_server[cat_type])} catches*\n"
@@ -4880,12 +5592,10 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
 
                 parts.append(part_two)
 
-            for rain_msg in parts:
-                if ":i:" not in rain_msg:
-                    continue
+            parts = [rain_msg for rain_msg in parts if ":i:" in rain_msg]
+            for i, rain_msg in enumerate(parts):
                 # this is to bypass character limit up to 4k
-                v = LayoutView()
-                v.add_item(TextDisplay(rain_msg))
+                v = build_rain_summary_view(rain_msg, starter_id, guild.id, i == len(parts) - 1)
                 try:
                     await message.channel.send(view=v)
                 except Exception:
@@ -4899,29 +5609,15 @@ async def rain_end(message: discord.Message, channel: Channel, force_summary: di
         pass
 
 
-@bot.tree.command(description="redeem plush badge")
-async def plushbadge(message: discord.Interaction):
-    await message.response.send_message(
-        f"""if you:
-1. have previously *purchased* **[the cat bot plush](<https://makeship.com/products/cat-bot-plush>)**,
-2. *dont* already have {get_emoji("plush_badge")} in your /inventory, and
-3. have a *proof* of purchase;
-
-please **open a ticket** in our support server to get the badge: discord.gg/staring""",
-        ephemeral=True,
-    )
-
-
 @bot.tree.command(description="its raining cats")
-async def rain(message: discord.Interaction):
+@discord.app_commands.describe(minutes="If specified, starts a rain, skipping the embed")
+async def rain(message: discord.Interaction, minutes: int | None = None):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     user = await User.get_or_create(user_id=message.user.id)
     profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
     server = await Server.get_or_create(server_id=message.guild.id)
-
-    if not user.rain_minutes:
-        user.rain_minutes = 0
-        await user.save()
 
     # this is the silly popup when you click the button
     class RainModal(Modal):
@@ -4947,20 +5643,13 @@ async def rain(message: discord.Interaction):
             except Exception:
                 await interaction.response.send_message("number pls", ephemeral=True)
                 return
-            await do_rain(interaction, duration)
+            await do_rain(interaction, duration, False)
 
-    async def do_rain(interaction: discord.Interaction, rain_length: int) -> None:
+    async def do_rain(interaction: discord.Interaction, rain_length: int, anon: bool) -> None:
         # i LOOOOVE checks
         assert interaction.guild is not None
         assert isinstance(interaction.channel, GuildMessageable)
-        user = await User.get_or_create(user_id=interaction.user.id)
-        profile = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
-        channel = await Channel.get_or_none(channel_id=interaction.channel.id)
         await server.refresh_from_db()
-
-        if not user.rain_minutes:
-            user.rain_minutes = 0
-            await user.save()
 
         if not server.do_rain:
             await interaction.response.send_message("rain is disabled in this server.", ephemeral=True)
@@ -4970,48 +5659,59 @@ async def rain(message: discord.Interaction):
             await interaction.response.send_message("last time i checked weather can not change for a negative amount of time", ephemeral=True)
             return
 
-        if rain_length > user.rain_minutes + profile.rain_minutes or user.rain_minutes < 0:
-            await interaction.response.send_message(
-                "you dont have enough rain! buy some more [here](<https://catbot.shop>)",
-                ephemeral=True,
-            )
-            return
+        async with transaction() as conn:
+            user = await User.get_or_create(conn, user_id=interaction.user.id)
+            profile = await Profile.get_or_create(conn, guild_id=interaction.guild.id, user_id=interaction.user.id)
 
-        if not channel:
-            await interaction.response.send_message("please run this in a setupped channel.", ephemeral=True)
-            return
+            if not user.rain_minutes:
+                user.rain_minutes = 0
 
-        if channel.cat:
-            await interaction.response.send_message("please catch the cat in this channel first.", ephemeral=True)
-            return
+            if rain_length > user.rain_minutes + profile.rain_minutes or user.rain_minutes < 0:
+                await interaction.response.send_message(
+                    "you dont have enough rain! buy some more [here](<https://catbot.shop>)",
+                    ephemeral=True,
+                )
+                return
 
-        if channel.cat_rains > 0:
-            await interaction.response.send_message("there is already a rain running!", ephemeral=True)
-            return
+            channel_row = await conn.fetchrow("SELECT * FROM channel WHERE channel_id = $1 FOR UPDATE", interaction.channel.id)
+            if not channel_row:
+                await interaction.response.send_message("please run this in a setupped channel.", ephemeral=True)
+                return
+            channel = Channel(channel_row, connection=conn)
 
-        profile.rain_minutes_started += rain_length
-        channel.cat_rains = rain_length * 22
-        channel.yet_to_spawn = 0
-        await channel.save()
-        if profile.rain_minutes:
-            if rain_length > profile.rain_minutes:
-                user.rain_minutes -= rain_length - profile.rain_minutes
-                profile.rain_minutes = 0
+            if channel.cat:
+                await interaction.response.send_message("please catch the cat in this channel first.", ephemeral=True)
+                return
+
+            if channel.cat_rains > 0:
+                await interaction.response.send_message("there is already a rain running!", ephemeral=True)
+                return
+
+            profile.rain_minutes_started += rain_length
+            channel.cat_rains = rain_length * 22
+            channel.yet_to_spawn = 0
+            if profile.rain_minutes:
+                if rain_length > profile.rain_minutes:
+                    user.rain_minutes -= rain_length - profile.rain_minutes
+                    profile.rain_minutes = 0
+                else:
+                    profile.rain_minutes -= rain_length
             else:
-                profile.rain_minutes -= rain_length
-        else:
-            user.rain_minutes -= rain_length
-        await user.save()
-        await profile.save()
+                user.rain_minutes -= rain_length
+            await channel.save()
+            await user.save()
+            await profile.save()
+
         try:
-            await interaction.response.send_message(f"{rain_length:,}m cat rain was started by {interaction.user.mention}!")
+            starter = interaction.user.mention if not anon else "Anonymous"
+            await interaction.response.send_message(f"{rain_length:,}m cat rain was started by {starter}!")
             ch = bot.get_partial_messageable(config.RAIN_CHANNEL_ID)
             await ch.send(f"{interaction.user.id} started {rain_length}m rain in {interaction.channel.id} ({user.rain_minutes} left)")
         except Exception:
             pass
 
         config.cat_cought_rain[channel.channel_id] = {}
-        config.rain_starter[channel.channel_id] = interaction.user.id
+        config.rain_starter[channel.channel_id] = interaction.user.id if not anon else 0
         await spawn_cat(interaction.channel.id)
         await rain_recovery_loop(channel)
 
@@ -5025,53 +5725,77 @@ async def rain(message: discord.Interaction):
         style=ButtonStyle.blurple,
         disabled=not server.do_rain,
     )
-    button.callback = rain_modal
-
-    shopbutton = Button(emoji="🛒", label="Store", url="https://catbot.shop")
-
-    view = View(timeout=VIEW_TIMEOUT)
 
     server_rains = ""
     server_minutes = profile.rain_minutes
     if server_minutes > 0:
-        server_rains = f" (+**{server_minutes}** bonus {plural('minute', server_minutes)})"
+        server_rains = f" (+**{server_minutes:,}** bonus {plural('minute', server_minutes)})"
+    balance_line = f"You currently have **{user.rain_minutes:,}** {plural('minute', user.rain_minutes)} of rains!{server_rains}"
+
+    if minutes is not None:
+        try:
+            minutes = int(minutes)
+        except Exception:
+            await message.response.send_message("number pls", ephemeral=True)
+            return
+
+        button2 = Button(label="Rain Anonymously", disabled=not server.do_rain)
+
+        async def confirm_rain(interaction: discord.Interaction) -> None:
+            await message.delete_original_response()
+            await do_rain(interaction, minutes, False)
+
+        async def confirm_anon(interaction: discord.Interaction) -> None:
+            await message.delete_original_response()
+            await do_rain(interaction, minutes, True)
+
+        view = View(timeout=VIEW_TIMEOUT)
+        button.callback = confirm_rain
+        button2.callback = confirm_anon
+        view.add_item(button)
+        view.add_item(button2)
+        await message.response.send_message(f"Are you sure you want to start a {minutes}m Cat Rain?\n-# {balance_line}", view=view, ephemeral=True)
+        return
+
+    button.callback = rain_modal
+
+    shopbutton = Button(emoji="🛒", label="Store", url="https://catbot.shop")
 
     view = LayoutView(timeout=VIEW_TIMEOUT)
-
     embed = Container(
         "## ☔ Cat Rains",
         "Cat Rains are power-ups which spawn cats super fast for a limited amounts of time in a channel of your choice.",
-        f"""You can get those by buying them at our [store](<https://catbot.shop>) or by winning them in an event.
+        """You can get those by buying them at our [store](<https://catbot.shop>) or by winning them in an event.
 This bot is developed by a single person so buying one would be very appreciated.
-As a bonus, you will get access to {get_command_mention("editprofile")} and {get_command_mention("customcat")} commands!
+As a bonus, you will get access to `/supporter` commands!
 - 1 Rain Minute = 22 cats
 - Fastest times are not saved during rains.
 - Late catching time is reduced to 1 second.
 - Bonus cats are +1 instead of minigame.""",
         "===",
-        f"You currently have **{user.rain_minutes:,}** {plural('minute', user.rain_minutes)} of rains!{server_rains}",
+        balance_line,
         ActionRow(button, shopbutton),
     )
 
-    view.add_item(embed)
-
-    await message.response.send_message(view=view)
-
-
-@bot.tree.command(description="Buy Cat Rains!")
-async def store(message: discord.Interaction):
-    await message.response.send_message("☔ Cat rains make cats spawn instantly! Make your server active, get more cats and have fun!\n<https://catbot.shop>")
+    if message.type == discord.InteractionType.application_command:
+        view.add_item(embed)
+        await message.response.send_message(view=view)
+    else:
+        view.add_item(await nav_row(profile, "🎒"))
+        view.add_item(await inventory_row(profile, "☔"))
+        view.add_item(embed)
+        await message.response.edit_message(view=view)
 
 
 if config.DONOR_CHANNEL_ID:
 
-    @bot.tree.command(description="(SUPPORTER) Get a cosmetic custom cat! (non-tradeable, doesn't count towards anything)")
+    @supporter_group.command(description="Get a cosmetic custom cat! (non-tradeable, doesn't count towards anything)")
     @discord.app_commands.describe(
         name='The name of your custom cat. ("None" to remove)',
         image="Static/animated GIF, PNG, JPEG, WEBP, AVIF below 256 KB. Static images will be auto-compressed.",
         amount="The amount of your custom cat you want.",
     )
-    async def customcat(message: discord.Interaction, name: str, image: discord.Attachment | None = None, amount: int | None = None):
+    async def customcat(message: discord.Interaction, name: str | None = None, image: discord.Attachment | None = None, amount: int | None = None):
         global emojis
         assert message.guild is not None
         user = await User.get_or_create(user_id=message.user.id)
@@ -5108,16 +5832,46 @@ if config.DONOR_CHANNEL_ID:
                 if em_name in emojiss:
                     await emojiss[em_name].delete()
                 data = await image.read()
-                if image.content_type == "image/gif":
-                    new_em = await bot.create_application_emoji(name=em_name, image=data)
-                else:
+
+                if image.content_type != "image/gif":
+                    # resize
                     img = Image.open(io.BytesIO(data))
                     img.thumbnail((128, 128))
                     with io.BytesIO() as image_binary:
                         img.save(image_binary, format="PNG")
                         image_binary.seek(0)
-                        new_em = await bot.create_application_emoji(name=em_name, image=image_binary.getvalue())
+                        data = image_binary.getvalue()
+
+                # upload emoji
+                new_em = await bot.create_application_emoji(name=em_name, image=data)
                 emojiss[em_name] = new_em
+
+                # delete older emoji
+                if len(emojiss) > 1950:
+                    cut_count = len(emojiss) - 1950
+                    async for emo_user in User.limit(["user_id"], "custom_image != '' ORDER BY last_inventory_view ASC"):
+                        uid = emo_user.user_id
+                        if uid == user.user_id or f"{uid}cat" not in emojiss:
+                            continue
+                        await emojiss[f"{uid}cat"].delete()
+                        del emojiss[f"{uid}cat"]
+                        cut_count -= 1
+                        if cut_count <= 0:
+                            break
+
+                # reupload image
+                channeley = bot.get_partial_messageable(config.DONOR_CHANNEL_ID)
+                file = discord.File(io.BytesIO(data))
+                if "." in image.filename:
+                    ext = image.filename[image.filename.rfind(".") :]
+                    file.filename = "i" + ext
+                else:
+                    file.filename = "i"
+                msg = await channeley.send(file=file)
+                user.custom_image = msg.attachments[0].url
+                user.last_inventory_view = int(time.time())
+
+                # update emojis list
                 emojis = {k: str(v) for k, v in emojiss.items()}
                 try:
                     async with await anyio.open_file("config/emojis_cache.json", "w", encoding="utf-8") as f:
@@ -5134,7 +5888,7 @@ if config.DONOR_CHANNEL_ID:
         view.add_item(embedVar)
         await message.response.send_message(view=view, ephemeral=True)
 
-    @bot.tree.command(description="(SUPPORTER) Bless random Cat Bot users with doubled cats!")
+    @supporter_group.command(description="Bless random Cat Bot users with doubled cats!")
     async def bless(message: discord.Interaction):
         user = await User.get_or_create(user_id=message.user.id)
         do_edit = False
@@ -5192,9 +5946,14 @@ if config.DONOR_CHANNEL_ID:
             view = LayoutView(timeout=VIEW_TIMEOUT)
             container = Container(
                 "## :stars: Cat Blessings",
-                "When enabled, random Cat Bot users will have their cats blessed by you - and their catches will be doubled! Your bless chance increases by *0.0001%* per minute of rain bought.",
+                (
+                    "When enabled, random Cat Bot users will have their cats blessed by you - and their catches will be doubled! "
+                    "Your bless chance increases by *0.0001%* per minute of rain bought."
+                ),
                 "===",
-                f"Cats you blessed: **{user.cats_blessed:,}**\nYour bless chance is **{user_bless_chance:.4f}%**\nGlobal bless chance is **{global_bless_chance:.4f}%**",
+                f"""Cats you blessed: **{user.cats_blessed:,}**
+Your bless chance is **{user_bless_chance:.4f}%**
+Global bless chance is **{global_bless_chance:.4f}%**""",
                 "===",
                 Section(bbutton, f"Your blessings are currently **{'enabled' if user.blessings_enabled else 'disabled'}**."),
             )
@@ -5218,7 +5977,7 @@ if config.DONOR_CHANNEL_ID:
 
         await regen(message)
 
-    @bot.tree.command(description="(SUPPORTER) Customize your profile!")
+    @supporter_group.command(description="Customize your profile!")
     @discord.app_commands.rename(provided_emoji="emoji")
     @discord.app_commands.describe(
         color="Color for your profile in hex form (e.g. #6E593C)",
@@ -5266,22 +6025,47 @@ if config.DONOR_CHANNEL_ID:
         await message.response.send_message(view=view)
 
 
-@bot.tree.command(description="bumbum's scratch off game")
-async def scratch(message: discord.Interaction):
-    assert message.guild is not None
-    user = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
+PACK_INDEX = {pack["name"]: i for i, pack in enumerate(data.pack_data)}
 
-    async def scratch_callback(interaction: discord.Interaction) -> None:
-        if interaction.user != message.user:
-            await do_funny(interaction)
-            return
 
-        await user.refresh_from_db()
-        if user.scratchcards == 0:
-            await interaction.response.send_message("You have no scratch cards!", ephemeral=True)
-            return
+def apply_pack_rewards(profile: Profile, cats: dict[str, int], extras: dict[str, int], upgrades: int, opened: int) -> None:
+    for cat_type, cat_amount in cats.items():
+        if cat_amount:
+            profile[f"cat_{cat_type}"] += cat_amount
+    for key, amount in extras.items():
+        profile[key] += amount
+    profile.pack_upgrades += upgrades
+    profile.packs_opened += opened
 
-        log_stats("scratchcard")
+
+async def grant_pack_aches(interaction: discord.Interaction, profile: Profile, *, upgrades: int = 0, has_fail: bool = False) -> None:
+    await achemb(interaction, "packer", "followup")
+    if has_fail:
+        await achemb(interaction, "failed", "followup")
+    if profile.packs_opened >= 25:
+        await achemb(interaction, "super_packer", "followup")
+    if upgrades >= 5:
+        await achemb(interaction, "lucky_packy", "followup")
+
+
+def scratch_emoji(item: str) -> str:
+    return get_emoji("1rain" if item == "1m Rain" else f"{item.lower()}pack")
+
+
+async def start_scratch_game(
+    interaction: discord.Interaction,
+    user: Profile,
+    owner: discord.abc.User | discord.Member,
+    *,
+    finish_view: Callable[[LayoutView, Profile], Awaitable[None]] | None = None,
+    on_complete: Callable[[discord.Interaction], Awaitable[None]] | None = None,
+) -> bool:
+    async with transaction() as conn:
+        profile = await Profile.get_or_create(conn, guild_id=user.guild_id, user_id=user.user_id)
+        if profile.pack_lucky < 1:
+            return False
+
+        log_stats("pack_open", {"pack": "Lucky"})
 
         opts = data.scratch_opts.copy()
         random.shuffle(opts)
@@ -5290,287 +6074,406 @@ async def scratch(message: discord.Interaction):
         # this is solely so people who fall asleep midgame wont lose on rewards
         picks = opts[:10]
         winnings = ["Winnings:"]
-        user.scratchcards -= 1
+        profile.pack_lucky -= 1
+        profile.packs_opened += 1
         for opt in set(opts):
             amount = picks.count(opt) // 2
             if amount == 0:
                 continue
-            emoji = get_emoji("1rain" if opt == "1m Rain" else f"{opt.lower()}pack")
-            winnings.append(f"{emoji} x{amount}")
+            winnings.append(f"{scratch_emoji(opt)} x{amount}")
             if opt == "1m Rain":
-                user.rain_minutes += amount
+                profile.rain_minutes += amount
             else:
-                user[f"pack_{opt.lower()}"] += amount
-        await user.save()
+                profile[pack_field(opt)] += amount
+        await profile.save()
+    await user.refresh_from_db()
 
-        # each key has a list of indices where that item appears in picks
-        positions = {}
-        for i, x in enumerate(picks):
-            if x not in positions:
-                positions[x] = []
-            positions[x].append(i)
+    positions: dict[str, list[int]] = {}
+    for i, x in enumerate(picks):
+        positions.setdefault(x, []).append(i)
 
-        # this is used during minigame to determine when to reveal the pair
-        pairs = {}
-        for idxs in positions.values():
-            for i in range(0, len(idxs) - 1, 2):
-                a, b = idxs[i], idxs[i + 1]
-                pairs[a] = b
-                pairs[b] = a
+    pairs = {}
+    for idxs in positions.values():
+        for i in range(0, len(idxs) - 1, 2):
+            a, b = idxs[i], idxs[i + 1]
+            pairs[a] = b
+            pairs[b] = a
 
-        move_spaces = []
+    move_spaces: list[int] = []
 
-        async def scratch_spot(interaction: discord.Interaction) -> None:
-            if not interaction.custom_id or interaction.user != message.user:
-                await do_funny(interaction)
-                return
-            spot = int(interaction.custom_id)
-            if len(move_spaces) < 10 and spot not in move_spaces:
-                move_spaces.append(spot)
-            await refresh_board(interaction)
-
-        async def refresh_board(interaction: discord.Interaction) -> None:
-            nonlocal move_spaces
-            view = LayoutView(timeout=VIEW_TIMEOUT)
-            buttons = []
-            empty_idx = 10
-            if len(move_spaces) > 10:
-                move_spaces = move_spaces[:10]
-            for i in range(25):
-                if i not in move_spaces:
-                    if len(move_spaces) != 10:
-                        button = Button(emoji=get_emoji("empty"), custom_id=str(i), style=ButtonStyle.gray)
-                        button.callback = scratch_spot
-                    else:
-                        item = opts[empty_idx]
-                        empty_idx += 1
-                        button = Button(
-                            emoji=get_emoji("1rain" if item == "1m Rain" else f"{item.lower()}pack"),
-                            disabled=True,
-                            style=ButtonStyle.gray,
-                        )
-                    buttons.append(button)
-                    continue
-                move_number = move_spaces.index(i)
-                button = Button(
-                    emoji=get_emoji("1rain" if picks[move_number] == "1m Rain" else f"{picks[move_number].lower()}pack"),
-                    style=ButtonStyle.green if move_number in pairs and len(move_spaces) > pairs[move_number] else ButtonStyle.blurple,
-                    disabled=True,
-                )
-                buttons.append(button)
-
-            view.add_item(TextDisplay(f"Clicks remaining: {10 - len(move_spaces)}" if len(move_spaces) != 10 else "\n".join(winnings)))
-            for i in range(0, 25, 5):
-                view.add_item(ActionRow(*buttons[i : i + 5]))
-
-            if len(move_spaces) == 10:
-                await user.refresh_from_db()
-                button = Button(label=f"Scratch! ({user.scratchcards})", style=ButtonStyle.green, disabled=user.scratchcards == 0)
-                button.callback = scratch_callback
-                view.add_item(ActionRow(button))
-            await interaction.response.edit_message(view=view)
-
+    async def scratch_spot(interaction: discord.Interaction) -> None:
+        if not interaction.custom_id or interaction.user != owner:
+            await do_funny(interaction)
+            return
+        spot = int(interaction.custom_id)
+        if len(move_spaces) < 10 and spot not in move_spaces:
+            move_spaces.append(spot)
         await refresh_board(interaction)
 
-    view = LayoutView(timeout=VIEW_TIMEOUT)
-    button = Button(label=f"Scratch! ({user.scratchcards})", style=ButtonStyle.green, disabled=user.scratchcards == 0)
-    button.callback = scratch_callback
-    view.add_item(
-        Container(
-            "## 🍀 Scratch Off",
-            f"You will be able to select **10 out of 25 spots**. Finding a __pair__ will give you it's respective prize. (example: finding 2x {get_emoji('diamondpack')} will give you a Diamond pack)",
-            "Get scratch cards by completing *Weekly Quests*.",
-            "===",
-            ActionRow(button),
-        )
-    )
-    await message.response.send_message(view=view)
+    async def refresh_board(interaction: discord.Interaction) -> None:
+        nonlocal move_spaces
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        buttons = []
+        empty_idx = 10
+        if len(move_spaces) > 10:
+            move_spaces = move_spaces[:10]
+        done = len(move_spaces) == 10
+        for i in range(25):
+            if i in move_spaces:
+                move_number = move_spaces.index(i)
+                matched = move_number in pairs and len(move_spaces) > pairs[move_number]
+                buttons.append(
+                    Button(
+                        emoji=scratch_emoji(picks[move_number]),
+                        style=ButtonStyle.green if matched else ButtonStyle.blurple,
+                        disabled=True,
+                    )
+                )
+                continue
+            if done:
+                buttons.append(Button(emoji=scratch_emoji(opts[empty_idx]), disabled=True, style=ButtonStyle.gray))
+                empty_idx += 1
+            else:
+                button = Button(emoji=get_emoji("empty"), custom_id=str(i), style=ButtonStyle.gray)
+                button.callback = scratch_spot
+                buttons.append(button)
+
+        view.add_item(TextDisplay("\n".join(winnings) if done else f"Clicks remaining: {10 - len(move_spaces)}"))
+        for i in range(0, 25, 5):
+            view.add_item(ActionRow(*buttons[i : i + 5]))
+
+        if done:
+            await user.refresh_from_db()
+            if finish_view:
+                await finish_view(view, user)
+            else:
+                again = Button(
+                    label=f"Scratch! ({user.pack_lucky})",
+                    style=ButtonStyle.green,
+                    disabled=user.pack_lucky == 0,
+                )
+
+                async def scratch_again(interaction: discord.Interaction) -> None:
+                    if interaction.user != owner:
+                        await do_funny(interaction)
+                        return
+                    if not await start_scratch_game(interaction, user, owner):
+                        await interaction.response.send_message("You have no Lucky packs!", ephemeral=True)
+
+                again.callback = scratch_again
+                view.add_item(ActionRow(again))
+
+        await interaction.response.edit_message(view=view)
+
+        if done:
+            await grant_pack_aches(interaction, user)
+            if on_complete:
+                await on_complete(interaction)
+
+    await refresh_board(interaction)
+    return True
 
 
 @bot.tree.command(description="View and open packs")
 async def packs(message: discord.Interaction):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
 
-    async def process_pack_opening(limit: int | None = None) -> discord.Embed | None:
+    open_at_once = 1
+    guild_id = message.guild.id
+    user_id = message.user.id
+    user = await Profile.get_or_create(guild_id=guild_id, user_id=user_id)
+    global_user = await User.get_or_create(user_id=user_id)
+
+    # lucky pack is interactive, so it is excluded from bulk open
+    interactive_packs = {"Lucky"}
+
+    pack_emojis = "".join(get_emoji(i["name"].lower() + "pack") for i in data.pack_data if not i["special"])
+    description = (
+        f"There are 8 types of packs: {pack_emojis}. When opening a pack, there is a **30% chance** it upgrades to the next tier, "
+        f"then another 30% for another upgrade... That means even a {get_emoji('woodenpack')} can upgrade all the way to "
+        f"{get_emoji('celestialpack')} if you get lucky enough."
+    )
+
+    async def process_pack_opening(pack_types: set[str] | None = None, max_packs: int | None = None) -> tuple[Container | None, int, bool]:
+        async with transaction() as conn:
+            profile = await Profile.get_or_create(conn, guild_id=guild_id, user_id=user_id)
+
+            total_packs = sum(
+                profile[pack_field(pack["name"])]
+                for pack in data.pack_data
+                if pack["name"] not in interactive_packs and (pack_types is None or pack["name"] in pack_types)
+            )
+            if max_packs is not None:
+                total_packs = min(total_packs, max_packs)
+            if total_packs < 1:
+                return None, 0, False
+
+            pack_results: list[str] = []
+            reward_results: list[str] = []
+            cats_received = {cat: 0 for cat in cattypes}
+            extras_received: dict[str, int] = {}
+            total_upgrades = 0
+            opened_packs = 0
+            highest_upgrades = 0
+            has_fails = False
+
+            for level, pack_data in enumerate(data.pack_data):
+                if opened_packs >= total_packs:
+                    break
+                pack_name = pack_data["name"]
+                if pack_name in interactive_packs or (pack_types is not None and pack_name not in pack_types):
+                    continue
+                pack_id = pack_field(pack_name)
+                amount_to_open = min(profile[pack_id], total_packs - opened_packs)
+                if amount_to_open < 1:
+                    continue
+
+                log_stats("pack_open", {"pack": pack_name})
+                pack_results.append(f"{amount_to_open:,}x {get_short_emoji(pack_name.lower() + 'pack')}")
+                for _ in range(amount_to_open):
+                    chosen_type, cat_amount, ups, reward, extras = get_pack_rewards(level, is_single=False)
+                    assert isinstance(reward, str)
+                    for key, amount in extras.items():
+                        extras_received[key] = extras_received.get(key, 0) + amount
+                    total_upgrades += ups
+                    highest_upgrades = max(highest_upgrades, ups)
+                    reward_results.append(reward)
+                    cats_received[chosen_type] += cat_amount
+                    has_fails = has_fails or (chosen_type == "Fine" and cat_amount == 1)
+
+                profile[pack_id] -= amount_to_open
+                opened_packs += amount_to_open
+
+            apply_pack_rewards(profile, cats_received, extras_received, total_upgrades, opened_packs)
+            await profile.save()
+
         await user.refresh_from_db()
 
-        pack_names = [pack["name"] for pack in data.pack_data]
-        total_pack_count = sum(user[f"pack_{pack_id.lower()}"] for pack_id in pack_names)
+        pack_list = "**" + ", ".join(pack_results) + "**"
+        reward_list = "\n".join(reward_results)
+        title = f"## Opened {opened_packs:,} {plural('pack', opened_packs)}!"
+        if len(reward_list) > 3995 - len(title) - len(pack_list):
+            summary_lines = [f"{get_emoji(cat.lower() + 'cat')} x{cats_received[cat]:,}" for cat in cattypes if cats_received[cat] > 0]
+            if extras_received.get("pack_lucky"):
+                summary_lines.append(f"{get_emoji('luckypack')} x{extras_received['pack_lucky']:,}")
+            if extras_received.get("rain_minutes"):
+                summary_lines.append(f"☔ {extras_received['rain_minutes']:,}m")
+            reward_list = "\n".join(summary_lines)
 
-        if total_pack_count < 1:
-            return None
+        return Container(title, f"{pack_list}\n\n{reward_list}"), highest_upgrades, has_fails
 
-        real_to_open = total_pack_count
-        if limit:
-            real_to_open = min(limit, total_pack_count)
-
-        display_cats = real_to_open >= 50
-        results_header = []
-        results_detail = []
-        results_percat = {cat: 0 for cat in cattypes}
-        total_upgrades = 0
-        opened_so_far = 0
-
-        for level, pack in enumerate(pack_names):
-            if opened_so_far >= real_to_open:
-                break
-            log_stats("pack_open", {"pack": pack})
-            pack_id = f"pack_{pack.lower()}"
-            this_packs_count = user[pack_id]
-            if this_packs_count < 1:
-                continue
-
-            opening_this = min(this_packs_count, real_to_open - opened_so_far)
-
-            results_header.append(f"{opening_this:,}x {get_emoji(pack.lower() + 'pack')}")
-            for _ in range(opening_this):
-                chosen_type, cat_amount, upgrades, rewards = get_pack_rewards(level, is_single=False)
-                total_upgrades += upgrades
-                if not display_cats:
-                    results_detail.append(rewards)
-                results_percat[chosen_type] += cat_amount
-
-            user[pack_id] -= opening_this
-            opened_so_far += opening_this
-
-        user.packs_opened += opened_so_far
-        user.pack_upgrades += total_upgrades
-        for cat_type, cat_amount in results_percat.items():
-            user[f"cat_{cat_type}"] += cat_amount
-        await user.save()
-
-        final_header = f"Opened {opened_so_far:,} {plural('pack', opened_so_far)}!"
-        pack_list = "**" + ", ".join(results_header) + "**"
-        final_result = "\n".join(results_detail)
-
-        if display_cats or len(final_result) > 4000 - len(pack_list):
-            cat_summary = []
-            for cat in cattypes:
-                if results_percat[cat] > 0:
-                    cat_summary.append(f"{get_emoji(cat.lower() + 'cat')} x{results_percat[cat]:,}")
-            final_result = "\n".join(cat_summary)
-
-        if len(final_result) > 0:
-            final_result = "\n\n" + final_result
-
-        return discord.Embed(title=final_header, description=f"{pack_list}{final_result}", color=Colors.brown)
-
-    async def confirm_open_all(interaction: discord.Interaction) -> None:
+    async def ask_bulk(interaction: discord.Interaction) -> None:
         if interaction.user != message.user:
             await do_funny(interaction)
             return
 
         async def do_it(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
-            await interaction.delete_original_response()
-            await open_all_packs(interaction)
+            item = modal.find_item(67)
+            assert isinstance(item, discord.ui.Select)
+            await open_all_packs(interaction, set(item.values))
 
-        confirm_view = View(timeout=VIEW_TIMEOUT)
-        yes_btn = Button(label="Yes, Open All", style=ButtonStyle.green)
-        yes_btn.callback = do_it
-        confirm_view.add_item(yes_btn)
-
-        await interaction.response.send_message("Are you sure you want to open ALL your packs?", view=confirm_view, ephemeral=True)
-
-    def gen_view(user: Profile) -> tuple[View, bool]:
-        view = View(timeout=VIEW_TIMEOUT)
-        empty = True
-        has_special = False
-        total_amount = 0
-        for pack in data.pack_data:
-            if user[f"pack_{pack['name'].lower()}"] < 1:
+        await user.refresh_from_db()
+        modal = Modal(title="Bulk Open Packs")
+        options = []
+        for pack in sorted(data.pack_data, key=lambda pack: pack["special"]):
+            pack_name = pack["name"]
+            if pack_name in interactive_packs:
                 continue
-            empty = False
-            amount = user[f"pack_{pack['name'].lower()}"]
-            total_amount += amount
+            pack_count = user[pack_field(pack_name)]
+            if pack_count < 1:
+                continue
+
+            options.append(
+                discord.SelectOption(
+                    emoji=get_emoji(pack_name.lower() + "pack"),
+                    label=f"{pack_name} ({pack_count:,})",
+                    default=not pack["special"],
+                    value=pack_name,
+                )
+            )
+        if not options:
+            await interaction.response.send_message("u have no packs", ephemeral=True)
+            return
+        modal.add_item(
+            discord.ui.Label(
+                text="Choose pack types to open",
+                description="This will open *all* packs of the selected types.",
+                component=discord.ui.Select(options=options, id=67, min_values=1, max_values=len(options)),
+            )
+        )
+        modal.on_submit = do_it
+        await interaction.response.send_modal(modal)
+
+    def gen_buttons(profile: Profile) -> tuple[list[ActionRow], int]:
+        buttons = []
+        total_packs = 0
+        bulkable_packs = 0
+        for pack in data.pack_data:
+            pack_name = pack["name"]
+            pack_count = profile[pack_field(pack_name)]
+            if pack_count < 1:
+                continue
+
+            if is_exclusive_pack(pack):
+                style = ButtonStyle.red
+            elif pack["special"]:
+                style = ButtonStyle.green
+            else:
+                style = ButtonStyle.blurple
             button = Button(
-                emoji=get_emoji(pack["name"].lower() + "pack"),
-                label=f"{pack['name']} ({amount:,})",
-                style=ButtonStyle.blurple if not pack["special"] else ButtonStyle.green,
-                custom_id=pack["name"],
+                emoji=get_emoji(pack_name.lower() + "pack"),
+                label=f"{pack_name} ({pack_count:,})",
+                style=style,
+                custom_id=pack_name,
             )
             button.callback = open_pack
-            view.add_item(button)
-            if pack["special"]:
-                has_special = True
-        if empty:
-            view.add_item(Button(label="No packs left!", disabled=True))
-        if total_amount > 5:
-            button = Button(label=f"Open all! ({total_amount:,})", style=ButtonStyle.gray)
-            button.callback = confirm_open_all
-            view.add_item(button)
-        return view, has_special
+            buttons.append(button)
+            total_packs += pack_count
+            if pack_name not in interactive_packs:
+                bulkable_packs += pack_count
+        if total_packs == 0:
+            buttons.append(Button(label="No packs left!", disabled=True))
+        if bulkable_packs >= 5:
+            button = Button(label="Bulk Open", style=ButtonStyle.gray)
+            button.callback = ask_bulk
+            buttons.append(button)
 
-    def get_pack_rewards(level: int, is_single: bool = True) -> tuple[str, int, int, str | list[str]]:
-        # returns cat_type, cat_amount, upgrades, verbal_output
-        reward_texts: list[str] = []
-        build_string = ""
+        rows = [ActionRow(*buttons[i : i + 4]) for i in range(0, len(buttons), 4)]
+        return rows, total_packs
+
+    async def pack_result_view(container: Container, *, force_back: bool = False) -> LayoutView:
+        buttons, total_packs = gen_buttons(user)
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(user, "🎒"))
+        view.add_item(await inventory_row(user, "goldpack"))
+        container.add_item(Separator())
+        for row in buttons:
+            container.add_item(row)
+        view.add_item(container)
+        if force_back or total_packs:
+            back_button = Button(label="Back", style=ButtonStyle.primary, emoji="⬅️")
+            back_button.callback = go_back
+            view.add_item(ActionRow(back_button))
+        return view
+
+    def get_pack_rewards(level: int, is_single: bool = True) -> tuple[str, int, int, str | list[str], dict[str, int]]:
+        # roll outcome first, then format single-open frames or a bulk one-liner
+        path: list[str] = [data.pack_data[level]["name"]]
         upgrades = 0
-        if not is_single:
-            build_string = get_emoji(data.pack_data[level]["name"].lower() + "pack")
+        extras: dict[str, int] = {}
+        pumpkin_face: str | None = None
 
-        is_special = data.pack_data[level]["special"]
+        if path[0] == "Pumpkin":
+            is_trick = random.random() < 0.5
+            pumpkin_face = "😈 Trick" if is_trick else "😋 Treat"
+            table = data.pumpkin_trick if is_trick else data.pumpkin_treat
+            reward_kind, reward_value, _ = random.choices(table, weights=[row[2] for row in table], k=1)[0]
+
+            if reward_kind != "pack":
+                fine_emoji = get_aura_emoji("Fine", user.cat_auras, short=True)
+                if reward_kind == "cats":
+                    cat_amount, short_text, long_text = 5, f"{fine_emoji} 5", f"{fine_emoji} 5 Fine cats"
+                elif reward_kind == "pack_lucky":
+                    extras["pack_lucky"] = 1
+                    cat_amount, short_text, long_text = 0, f"{get_emoji('luckypack')} 1", f"a {get_emoji('luckypack')} Lucky pack"
+                else:
+                    extras["rain_minutes"] = 1
+                    cat_amount, short_text, long_text = 0, "☔ 1m", "☔ 1 minute of rain"
+
+                pumpkin_emoji = get_short_emoji("pumpkinpack")
+                if is_single:
+                    frames = [f"{pumpkin_emoji} Pumpkin\n"]
+                    spin_start = random.randint(0, 1)
+                    faces = ["😈 Trick", "😋 Treat"]
+                    for i in range(5):
+                        frames.append(f"{faces[(spin_start + i) % 2]}\nOpening {pumpkin_emoji} Pumpkin...")
+                    frames.append(f"{pumpkin_face}!\nOpening {pumpkin_emoji} Pumpkin...\n\nYou got {long_text}!")
+                    return "Fine", cat_amount, 0, frames, extras
+                return "Fine", cat_amount, 0, f"{pumpkin_emoji} -> {pumpkin_face.split()[0]} -> {short_text}", extras
+
+            level = PACK_INDEX[reward_value]
+            path.append(reward_value)
+            upgrades = 1
+
         first_boost = 1
-        if is_special:
-            # find first non-special level
+        if data.pack_data[level]["special"]:
+            upgrade_chance = 70
             while data.pack_data[level + first_boost]["special"]:
                 first_boost += 1
+        elif data.pack_data[level]["name"] == "Celestial":
+            upgrade_chance = 0
+        else:
+            upgrade_chance = 30
 
-        # bump rarity
-        while random.uniform(1, 100) <= data.pack_data[level]["upgrade"]:
-            if is_single:
-                reward_texts.append(f"{get_emoji(data.pack_data[level]['name'].lower() + 'pack')} {data.pack_data[level]['name']}\n" + build_string)
-                build_string = f"Upgraded from {get_emoji(data.pack_data[level]['name'].lower() + 'pack')} {data.pack_data[level]['name']}!\n" + build_string
-            else:
-                build_string += f" -> {get_emoji(data.pack_data[level + first_boost]['name'].lower() + 'pack')}"
+        while random.uniform(1, 100) <= upgrade_chance:
             level += first_boost
             first_boost = 1
             upgrades += 1
-        final_level = data.pack_data[level]
-        if is_single:
-            reward_texts.append(f"{get_emoji(final_level['name'].lower() + 'pack')} {final_level['name']}\n" + build_string)
+            path.append(data.pack_data[level]["name"])
+            if path[-1] == "Celestial":
+                break
 
-        # select cat type
-        goal_value = final_level["value"]
-        chosen_type = random.choice(cattypes)
-        cat_emoji = get_aura_emoji(chosen_type, user.cat_auras)
-        pre_cat_amount: float = goal_value / CAT_VALUES[chosen_type]
-        if pre_cat_amount % 1 > random.random():
-            cat_amount = math.ceil(pre_cat_amount)
-        else:
-            cat_amount = math.floor(pre_cat_amount)
-        if pre_cat_amount < 1:
-            if is_single:
-                reward_texts.append(
-                    reward_texts[-1] + f"\n{round(pre_cat_amount * 100, 2)}% chance for a {get_aura_emoji(chosen_type, user.cat_auras)} {chosen_type} cat"
-                )
-                reward_texts.append(reward_texts[-1] + ".")
-                reward_texts.append(reward_texts[-1] + ".")
-                reward_texts.append(reward_texts[-1] + ".")
+        rolled_type = random.choice(cattypes)
+        rolled_emoji = get_aura_emoji(rolled_type, user.cat_auras, short=True)
+        pre_cat_amount: float = data.pack_data[level]["value"] / CAT_VALUES[rolled_type]
+        cat_amount = math.ceil(pre_cat_amount) if pre_cat_amount % 1 > random.random() else math.floor(pre_cat_amount)
+        chance_pct = round(pre_cat_amount * 100, 2) if pre_cat_amount < 1 else None
+
+        chosen_type, cat_emoji = rolled_type, rolled_emoji
+        won_chance = chance_pct is not None and cat_amount == 1
+        if chance_pct is not None and not won_chance:
+            chosen_type = "Fine"
+            cat_amount = 1
+            cat_emoji = get_aura_emoji("Fine", user.cat_auras, short=True)
+
+        def pe(name: str) -> str:
+            return get_short_emoji(name.lower() + "pack")
+
+        if not is_single:
+            parts = [pe(path[0])]
+            if pumpkin_face:
+                parts.append(pumpkin_face.split()[0])
+            parts.extend(pe(name) for name in path[1:])
+            line = " -> ".join(parts)
+            if chance_pct is not None:
+                line += f" {chance_pct}% {rolled_emoji}? {'✅' if won_chance else '❌'} -> {cat_emoji} 1"
             else:
-                build_string += f" {round(pre_cat_amount * 100, 2)}% {cat_emoji}? "
-            if cat_amount == 1:
-                # success
-                if is_single:
-                    reward_texts.append(reward_texts[-1] + "\n✅ Success!")
-                else:
-                    build_string += f"✅ -> {cat_emoji} 1"
-            else:
-                # fail
-                if is_single:
-                    reward_texts.append(reward_texts[-1] + "\n❌ Fail!")
-                else:
-                    build_string += f"❌ -> {get_aura_emoji('Fine', user.cat_auras)} 1"
-                chosen_type = "Fine"
-                cat_amount = 1
-        elif not is_single:
-            build_string += f" {cat_emoji} {cat_amount:,}"
-        if is_single:
-            reward_texts.append(
-                reward_texts[-1] + f"\nYou got {get_aura_emoji(chosen_type, user.cat_auras)} {cat_amount:,} {chosen_type} {plural('cat', cat_amount)}!"
-            )
-            return chosen_type, cat_amount, upgrades, reward_texts
-        return chosen_type, cat_amount, upgrades, build_string
+                line += f" {cat_emoji} {cat_amount:,}"
+            return chosen_type, cat_amount, upgrades, line, extras
+
+        frames: list[str] = []
+        build = ""
+        start = 0
+        if pumpkin_face:
+            pumpkin_emoji = pe("Pumpkin")
+            frames.append(f"{pumpkin_emoji} Pumpkin\n")
+            spin_start = random.randint(0, 1)
+            faces = ["😈 Trick", "😋 Treat"]
+            for i in range(5):
+                frames.append(f"{faces[(spin_start + i) % 2]}\nOpening {pumpkin_emoji} Pumpkin...")
+            frames.append(f"{pumpkin_face}!\nOpening {pumpkin_emoji} Pumpkin...")
+            build = f"Upgraded from {pumpkin_emoji} Pumpkin ({pumpkin_face})!\n"
+            start = 1
+
+        for name in path[start:-1]:
+            frames.append(f"{pe(name)} {name}\n" + build)
+            build = f"Upgraded from {pe(name)} {name}!\n" + build
+
+        current = f"{pe(path[-1])} {path[-1]}\n" + build
+        frames.append(current)
+
+        if chance_pct is not None:
+            current += f"\n{chance_pct}% chance for a {rolled_emoji} {rolled_type} cat"
+            frames.append(current)
+            for dots in (".", "..", "..."):
+                frames.append(current + dots)
+            current = frames[-1] + ("\n✅ Success!" if won_chance else "\n❌ Fail!")
+            frames.append(current)
+
+        frames.append(current + f"\nYou got {cat_emoji} {cat_amount:,} {chosen_type} {plural('cat', cat_amount)}!")
+        return chosen_type, cat_amount, upgrades, frames, extras
 
     async def open_pack(interaction: discord.Interaction) -> None:
         if not interaction.custom_id or interaction.user != message.user:
@@ -5578,79 +6481,149 @@ async def packs(message: discord.Interaction):
             return
 
         pack = interaction.custom_id
-        await user.refresh_from_db()
-        if user[f"pack_{pack.lower()}"] < 1:
+
+        if pack == "Lucky":
+
+            async def after_scratch(view: LayoutView, profile: Profile) -> None:
+                again = Button(
+                    label=f"Scratch! ({profile.pack_lucky})",
+                    style=ButtonStyle.green,
+                    disabled=profile.pack_lucky == 0,
+                )
+
+                async def scratch_again(interaction: discord.Interaction) -> None:
+                    if interaction.user != message.user:
+                        await do_funny(interaction)
+                        return
+                    if not await start_scratch_game(interaction, user, message.user, finish_view=after_scratch, on_complete=advance_tutorial):
+                        await interaction.response.send_message("You have no Lucky packs!", ephemeral=True)
+
+                again.callback = scratch_again
+                back_button = Button(label="Back", style=ButtonStyle.primary, emoji="⬅️")
+                back_button.callback = go_back
+                view.add_item(ActionRow(again, back_button))
+
+            if not await start_scratch_game(interaction, user, message.user, finish_view=after_scratch, on_complete=advance_tutorial):
+                await interaction.response.edit_message(view=await gen_main())
             return
-        level = next((i for i, p in enumerate(data.pack_data) if p["name"] == pack), 0)
 
-        chosen_type, cat_amount, upgrades, reward_texts = get_pack_rewards(level)
-        user[f"cat_{chosen_type}"] += cat_amount
-        user.pack_upgrades += upgrades
-        user.packs_opened += 1
-        user[f"pack_{pack.lower()}"] -= 1
-        await user.save()
+        if open_at_once > 1:
+            await open_all_packs(interaction, {pack}, open_at_once)
+            return
 
+        opened: tuple[str, int, int, list[str]] | None = None
+        async with transaction() as conn:
+            profile = await Profile.get_or_create(conn, guild_id=guild_id, user_id=user_id)
+            if profile[pack_field(pack)] >= 1:
+                chosen_type, cat_amount, upgrades, reward_texts, extras = get_pack_rewards(PACK_INDEX[pack])
+                assert isinstance(reward_texts, list)
+                apply_pack_rewards(profile, {chosen_type: cat_amount}, extras, upgrades, 1)
+                profile[pack_field(pack)] -= 1
+                await profile.save()
+                opened = (chosen_type, cat_amount, upgrades, reward_texts)
+        await user.refresh_from_db()
+        if not opened:
+            await interaction.response.edit_message(view=await gen_main())
+            return
+
+        chosen_type, cat_amount, upgrades, reward_texts = opened
         log_stats("pack_open", {"pack": pack})
 
-        embed = discord.Embed(title=reward_texts[0], color=Colors.brown)
-        await interaction.response.edit_message(embed=embed, view=None)
+        view = LayoutView(timeout=1)
+        view.add_item(Container(f"## {reward_texts[0]}"))
+        await interaction.response.edit_message(view=view)
+        last_container = None
         for reward_text in reward_texts[1:]:
             await asyncio.sleep(1)
             things = reward_text.split("\n", 1)
-            embed = discord.Embed(title=things[0], description=things[1], color=Colors.brown)
-            await interaction.edit_original_response(embed=embed)
+            view = LayoutView(timeout=1)
+            last_container = Container(f"## {things[0]}", things[1])
+            view.add_item(last_container)
+            await interaction.edit_original_response(view=view)
         await asyncio.sleep(1)
-        view, _ = gen_view(user)
-        await interaction.edit_original_response(view=view)
 
+        assert last_container is not None
+        await interaction.edit_original_response(view=await pack_result_view(last_container))
+        await grant_pack_aches(interaction, user, upgrades=upgrades, has_fail=chosen_type == "Fine" and cat_amount == 1)
+        await advance_tutorial(interaction)
+
+    async def advance_tutorial(interaction: discord.Interaction) -> None:
         await global_user.refresh_from_db()
         if global_user.tutorial_state == 8:
             global_user.tutorial_state = 9
             await global_user.save()
             await interaction.followup.send(view=await get_tutorial_view(message.user.id), ephemeral=True)
 
-    async def open_all_packs(interaction: discord.Interaction) -> None:
-        if not (embed := await process_pack_opening(10000)):
+    async def open_all_packs(interaction: discord.Interaction, pack_types: set[str] | None = None, max_packs: int | None = None) -> None:
+        embed, highest_upgrades, has_fails = await process_pack_opening(pack_types, max_packs)
+        if not embed:
+            await interaction.response.edit_message(view=await gen_main())
             return
 
-        await message.edit_original_response(embed=embed, view=None)
+        view = LayoutView(timeout=1)
+        view.add_item(embed)
+        await interaction.response.edit_message(view=view)
+
         await asyncio.sleep(1)
-        view, _ = gen_view(user)
-        await message.edit_original_response(view=view)
+        await interaction.edit_original_response(view=await pack_result_view(embed, force_back=True))
+        await grant_pack_aches(interaction, user, upgrades=highest_upgrades, has_fail=has_fails)
+        await advance_tutorial(interaction)
 
-        await global_user.refresh_from_db()
-        if global_user.tutorial_state == 8:
-            global_user.tutorial_state = 9
-            await global_user.save()
-            await interaction.followup.send(view=await get_tutorial_view(message.user.id), ephemeral=True)
+    async def go_back(interaction: discord.Interaction) -> None:
+        if interaction.user != message.user:
+            return await do_funny(interaction)
+        await user.refresh_from_db()
+        await interaction.response.edit_message(view=await gen_main())
 
-    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-    global_user = await User.get_or_create(user_id=message.user.id)
-    view, has_special = gen_view(user)
-    description = "Each pack starts at one of eight tiers of increasing value - Wooden, Stone, Bronze, Silver, Gold, Platinum, Diamond, or Celestial - and can repeatedly move up tiers with a 30% chance per upgrade. This means that even a pack starting at Wooden, through successive upgrades, can reach the Celestial tier.\n[Chance Info](<https://catbot.minkos.lol/packs>)"
-    if has_special:
-        description += "\n\n**Special Packs** are packs highlighted in green. Their upgrade chance is 70% instead of 30% and they start below Wooden."
-    description += "\n\nClick the buttons below to start opening packs!"
-    embed = discord.Embed(title=f"{get_emoji('goldpack')} Packs", description=description, color=Colors.brown)
-    await message.response.send_message(embed=embed, view=view)
+    async def switch_amount(interaction: discord.Interaction) -> None:
+        nonlocal open_at_once
+        if interaction.user != message.user:
+            return await do_funny(interaction)
+        open_amounts = [1, 5, 10, 25, 50, 100]
+        open_at_once = open_amounts[(open_amounts.index(open_at_once) + 1) % len(open_amounts)]
+        await interaction.response.edit_message(view=await gen_main())
 
+    async def send_help(interaction: discord.Interaction) -> None:
+        help_text = f"""{description}
 
-def make_refresh_and_reminder_buttons(user, gen_main_cb, toggle_reminders_cb) -> tuple[Button, Button]:
-    refresh_button = Button(emoji="🔄", label="Refresh", style=ButtonStyle.blurple)
-    refresh_button.callback = gen_main_cb
+**Special Packs** are highlighted in *green* and have a 70% upgrade chance instead of 30%.
+**Exclusive Packs** are highlighted in *red* and have a completely different opening mechanism.
 
-    if user.reminders_enabled:
-        reminder_button = Button(emoji="🔕", style=ButtonStyle.blurple)
-    else:
-        reminder_button = Button(label="Enable Reminders", emoji="🔔", style=ButtonStyle.green)
-    reminder_button.callback = toggle_reminders_cb
+[Check the Cat Bot Wiki](<https://catbot.wiki/packs>) for exact pack values, rewards, and opening mechanics."""
+        await interaction.response.send_message(help_text, ephemeral=True)
 
-    return refresh_button, reminder_button
+    async def gen_main() -> LayoutView:
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(user, "🎒"))
+        view.add_item(await inventory_row(user, "goldpack"))
+
+        buttons, total_packs = gen_buttons(user)
+        help_button = Button(emoji="❓")
+        help_button.callback = send_help
+        embed = Container(Section(f"## {get_emoji('goldpack')} Packs", help_button))
+
+        if user.packs_opened < 20:
+            embed.add_item(TextDisplay(description))
+        if total_packs >= 10:
+            amount_button = Button(label=str(open_at_once))
+            amount_button.callback = switch_amount
+            embed.add_item(Section("Packs to open at a time:", amount_button))
+        embed.add_item(Separator())
+        for row in buttons:
+            embed.add_item(row)
+        if total_packs >= 10:
+            embed.add_item(TextDisplay(f"-# {total_packs:,} total"))
+        view.add_item(embed)
+        return view
+
+    await send_or_edit(message, view=await gen_main())
 
 
 @bot.tree.command(description="why would anyone think a cattlepass would be a good idea (bp)")
 async def battlepass(message: discord.Interaction):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     current_mode = ""
     user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
     global_user = await User.get_or_create(user_id=message.user.id)
@@ -5662,32 +6635,40 @@ async def battlepass(message: discord.Interaction):
             await do_funny(interaction)
             return
         await user.refresh_from_db()
+
+        server = await Server.get_or_create(server_id=interaction.guild.id)
+        try:
+            current_server = await bot.fetch_guild(interaction.guild.id)
+            if server.name != current_server.name:
+                server.name = current_server.name
+                await server.save()
+        except Exception:
+            pass
+
         if not user.reminders_enabled:
             try:
                 dm_channel = await fetch_dm_channel(global_user)
                 await dm_channel.send(
-                    f"You have enabled reminders in {interaction.guild.name}. You can disable them in the /battlepass command in that server or by saying `disable {interaction.guild.id}` here any time."
+                    f"You have enabled reminders in {server.name}. "
+                    f"You can disable them in the /battlepass command in that server or by saying `disable {interaction.guild.id}` here any time."
                 )
             except Exception:
                 await interaction.response.send_message(
-                    "Failed. Ensure you have DMs open by going to Server > Privacy Settings > Allow direct messages from server members."
+                    "Failed. Ensure you have DMs open by going to Server > Privacy Settings > Allow direct messages from server members.",
+                    ephemeral=True,
                 )
                 return
 
         user.reminders_enabled = not user.reminders_enabled
         await user.save()
 
-        view = View(timeout=VIEW_TIMEOUT)
-        for button in make_refresh_and_reminder_buttons(user, gen_main, toggle_reminders):
-            view.add_item(button)
-
-        await interaction.response.edit_message(view=view)
+        await gen_main(interaction)
         await interaction.followup.send(
             f"Reminders are now {'enabled' if user.reminders_enabled else 'disabled'}.",
             ephemeral=True,
         )
 
-    async def gen_main(interaction: discord.Interaction, first: bool = False) -> None:
+    async def gen_main(interaction: discord.Interaction) -> None:
         nonlocal current_mode
         if interaction.user.id != message.user.id:
             await do_funny(interaction)
@@ -5698,7 +6679,7 @@ async def battlepass(message: discord.Interaction):
 
         await global_user.refresh_from_db()
         if global_user.vote_time_topgg + 12 * 3600 > time.time():
-            await progress(message, user, "vote")
+            await progress(interaction, user, "vote")
             await global_user.refresh_from_db()
 
         await user.refresh_from_db()
@@ -5707,25 +6688,39 @@ async def battlepass(message: discord.Interaction):
         now = discord.utils.utcnow() + datetime.timedelta(hours=4)
 
         if now.month == 12:
-            next_month = datetime.datetime(now.year + 1, 1, 1, tzinfo=datetime.timezone.utc)
+            next_month = datetime.datetime(now.year + 1, 1, 1, tzinfo=datetime.UTC)
         else:
-            next_month = datetime.datetime(now.year, now.month + 1, 1, tzinfo=datetime.timezone.utc)
+            next_month = datetime.datetime(now.year, now.month + 1, 1, tzinfo=datetime.UTC)
 
         next_month -= datetime.timedelta(hours=4)
 
         timestamp = int(next_month.timestamp())
 
-        description = f"Season ends <t:{timestamp}:R>\n\n"
+        has_bad = False
+
+        button = Button(emoji=get_emoji("goldpack"), custom_id="inv:packs")
+        button.callback = nav_callback(packs.callback)
+
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        embed = Container(
+            Section(
+                f"## Cattlepass Season {user.season}",
+                f"Season ends <t:{timestamp}:R>",
+                button,
+            ),
+            "===",
+        )
 
         # weekly
         if user.weekly_quest:
             weekly_quest = config.battle["quests"]["weekly"][user.weekly_quest]
-            month_start = datetime.datetime(now.year, now.month, 1, tzinfo=datetime.timezone.utc) - datetime.timedelta(hours=4)
-            description += f"__Weekly Quest__ (refreshes <t:{weekly_quest['end_time'] + int(month_start.timestamp())}:R>)\n"
+            month_start = int((datetime.datetime(now.year, now.month, 1, tzinfo=datetime.UTC) - datetime.timedelta(hours=4)).timestamp())
+            refresh_time = month_start + 604800 * (int((time.time() - month_start) // 604800) + 1)
+            description = f"__Weekly Quest__ *(refreshes <t:{refresh_time}:R>)*\n"
             if weekly_quest["progress"] > user.weekly_progress:
                 title = weekly_quest["title"]
                 if user.weekly_quest == "bonus":
-                    title = "Complete 3 [bonus minigames](https://catbot.wiki/cat-types#bonus-cats)"
+                    title = "Complete 2 [bonus minigames](https://catbot.wiki/cat-types#bonus-cats)"
                 description += f"{get_emoji(weekly_quest['emoji'])} {title} ({user.weekly_progress}/{weekly_quest['progress']})\n"
                 if user.weekly_quest != "different":
                     colored = int(user.weekly_progress / weekly_quest["progress"] * 10)
@@ -5734,41 +6729,48 @@ async def battlepass(message: discord.Interaction):
                     for cat_index in user.weekly_cattypes:
                         description += get_emoji(cattypes[cat_index].lower() + "cat")
                     description += "⬛" * (weekly_quest["progress"] - user.weekly_progress)
-                description += "\n- Reward: 2000 XP + 1 Scratchcard\n\n"
+                description += f"\nReward: 2000 XP + {get_emoji('luckypack')} Lucky pack"
             else:
-                description += f"✅ ~~{weekly_quest['title']}~~\n\n"
+                description += f"✅ ~~{weekly_quest['title']}~~"
+            embed.add_item(TextDisplay(description))
+            embed.add_item(Separator())
 
         # vote
+        description = ""
         streak_string = ""
         if global_user.vote_streak >= 5:
-            streak_string = f" (🔥 {global_user.vote_streak}x streak)"
+            streak_string = f" (🔥 {global_user.vote_streak}x)"
         if user.vote_cooldown != 0:
-            description += f"✅ ~~Vote on Top.gg~~\n- Refreshes <t:{int(user.vote_cooldown + 12 * 3600)}:R>{streak_string}\n"
+            description += f"✅ *Refreshes <t:{int(user.vote_cooldown + 12 * 3600)}:R>*{streak_string}"
         else:
+            has_bad = True
+
             # inform double vote xp during weekends
             is_weekend = (now - datetime.timedelta(hours=4)).weekday() >= 4
 
             if is_weekend:
                 description += "-# *Double Vote XP During Weekends*\n"
 
-            description += f"{get_emoji('topgg')} [Vote on Top.gg](https://top.gg/bot/966695034340663367/vote)\n"
+            description += f"{get_emoji('topgg')} [Vote on Top.gg](https://top.gg/bot/966695034340663367/vote)"
 
             if is_weekend:
-                description += f"- Reward: ~~{user.vote_reward}~~ **{user.vote_reward * 2}** XP"
+                description += f" - ~~{user.vote_reward}~~ **{user.vote_reward * 2}** XP"
             else:
-                description += f"- Reward: {user.vote_reward} XP"
+                description += f" - {user.vote_reward} XP"
 
             next_streak_data = get_streak_reward(global_user.vote_streak + 1)
             if next_streak_data["reward"] and global_user.vote_time_topgg + 24 * 3600 > time.time():
-                description += f" + {next_streak_data['emoji']} 1 {next_streak_data['reward'].capitalize()} pack"
+                description += f" + {next_streak_data['emoji']}"
 
-            description += f"{streak_string}\n"
+            description += streak_string
+        embed.add_item(TextDisplay(description))
 
         # catch
         catch_quest = config.battle["quests"]["catch"][user.catch_quest]
         if user.catch_cooldown != 0:
-            description += f"✅ ~~{catch_quest['title']}~~\n- Refreshes <t:{int(min(timestamp, user.catch_cooldown + 12 * 3600))}:R>\n"
+            description = f"✅ *Refreshes <t:{int(min(timestamp, user.catch_cooldown + 12 * 3600))}:R>*"
         else:
+            has_bad = True
             progress_string = ""
             if catch_quest["progress"] != 1:
                 if user.catch_quest == "finenice":
@@ -5779,36 +6781,44 @@ async def battlepass(message: discord.Interaction):
                     progress_string = f" ({real_progress})"
                 else:
                     progress_string = f" ({user.catch_progress}/{catch_quest['progress']})"
-            description += f"{get_emoji(catch_quest['emoji'])} {catch_quest['title']}{progress_string}\n- Reward: {user.catch_reward} XP\n"
+            description = f"{get_emoji(catch_quest['emoji'])} {catch_quest['title']}{progress_string} - {user.catch_reward} XP"
+        embed.add_item(TextDisplay(description))
 
         # misc
         misc_quest = config.battle["quests"]["misc"][user.misc_quest]
         if user.misc_cooldown != 0:
-            description += f"✅ ~~{misc_quest['title']}~~\n- Refreshes <t:{int(min(timestamp, user.misc_cooldown + 12 * 3600))}:R>\n\n"
+            description = f"✅ *Refreshes <t:{int(min(timestamp, user.misc_cooldown + 12 * 3600))}:R>*"
         else:
+            has_bad = True
             progress_string = ""
             if misc_quest["progress"] != 1:
                 progress_string = f" ({user.misc_progress}/{misc_quest['progress']})"
-            description += f"{get_emoji(misc_quest['emoji'])} {misc_quest['title']}{progress_string}\n- Reward: {user.misc_reward} XP\n\n"
+            description = f"{get_emoji(misc_quest['emoji'])} {misc_quest['title']}{progress_string} - {user.misc_reward} XP"
+        embed.add_item(TextDisplay(description))
+
+        embed.add_item(Separator())
 
         if user.battlepass >= len(config.battle["seasons"][str(user.season)]):
-            description += f"**Extra Rewards** [{user.progress}/2000 XP]\n"
+            description = f"**Extra Rewards** [{user.progress}/2000 XP]\n"
             colored = min(10, int(user.progress / 2000 * 10))
-            description += get_emoji("staring_square") * colored + "⬛" * (10 - colored) + " " + get_emoji("mysterypack") + "\n\n"
+            description += get_emoji("staring_square") * colored + "⬛" * (10 - colored) + " " + get_emoji("mysterypack")
         else:
             level_data = config.battle["seasons"][str(user.season)][user.battlepass]
-            description += f"**Level {user.battlepass + 1}/30** [{user.progress}/{level_data['xp']} XP]\n"
+            description = f"**Level {user.battlepass + 1}/30** [{user.progress}/{level_data['xp']} XP]\n"
             colored = int(user.progress / level_data["xp"] * 10)
             description += get_emoji("staring_square") * colored + "⬛" * (10 - colored)
 
             if level_data["reward"] == "Rain":
-                description += f" {get_emoji(str(level_data['amount']) + 'rain')}\n\n"
+                description += f" {get_emoji(str(level_data['amount']) + 'rain')}"
             elif level_data["reward"] in cattypes:
-                description += f" {level_data['amount']}x {get_emoji(level_data['reward'].lower() + 'cat')}\n\n"
+                description += f" {level_data['amount']}x {get_emoji(level_data['reward'].lower() + 'cat')}"
             else:
-                description += f" {get_emoji(level_data['reward'].lower() + 'pack')}\n\n"
+                description += f" {get_emoji(level_data['reward'].lower() + 'pack')}"
+
+        embed.add_item(TextDisplay(description))
 
         # season overview
+        description = ""
         levels = config.battle["seasons"][str(user.season)]
         for num, level_data in enumerate(levels):
             claimed_suffix = "_claimed" if num < user.battlepass else ""
@@ -5822,24 +6832,27 @@ async def battlepass(message: discord.Interaction):
                 description += "\n"
         description += f"*Then:* {get_emoji('mysterypack')} Mystery per 2000 XP"
 
-        embedVar = discord.Embed(
-            title=f"Cattlepass Season {user.season}",
-            description=description,
-            color=Colors.brown,
-        ).set_footer(text=rain_shill)
-        view = View(timeout=VIEW_TIMEOUT)
-        for button in make_refresh_and_reminder_buttons(user, gen_main, toggle_reminders):
-            view.add_item(button)
+        embed.add_item(TextDisplay(description))
 
-        if len(data.news_list) > len(global_user.news_state.strip()) or global_user.news_state.strip()[last_active_article] == "0":
-            embedVar.set_author(name="You have unread news! /news")
+        refresh_button = Button(emoji="🔄", label="Refresh", style=ButtonStyle.blurple, custom_id="refresh:battlepass")
+        refresh_button.callback = as_button_callback(battlepass.callback)
 
-        if first:
-            await interaction.response.send_message(embed=embedVar, view=view)
+        if user.reminders_enabled:
+            reminder_button = Button(emoji="🔕", style=ButtonStyle.blurple)
         else:
-            await interaction.response.edit_message(embed=embedVar, view=view)
+            reminder_button = Button(label="Enable Reminders", emoji="🔔", style=ButtonStyle.green)
+        reminder_button.callback = toggle_reminders
 
-    await gen_main(message, True)
+        view.add_item(await nav_row(user, "⬆️"))
+        view.add_item(embed)
+        view.add_item(ActionRow(refresh_button, reminder_button))
+
+        await send_or_edit(interaction, view=view)
+
+        if not has_bad:
+            await achemb(interaction, "all_done", "followup")
+
+    await gen_main(message)
 
     if global_user.tutorial_state == 7:
         global_user.tutorial_state = 8
@@ -5847,391 +6860,15 @@ async def battlepass(message: discord.Interaction):
         await message.followup.send(view=await get_tutorial_view(message.user.id), ephemeral=True)
 
 
-@bot.tree.command(description="vote for cat bot")
-async def vote(message: discord.Interaction):
-    view = View(timeout=1)
-    button = Button(label="Vote!", url="https://top.gg/bot/966695034340663367/vote", emoji=get_emoji("topgg"))
-    view.add_item(button)
-    await message.response.send_message(view=view)
-
-
-async def view_portfolio(interaction: discord.Interaction, person: discord.Member | discord.User, refresh: bool = False, hidden: bool | None = None):
-    assert interaction.guild is not None
-    if hidden is None:
-        hidden = False
-    profile = await Profile.get_or_create(user_id=person.id, guild_id=interaction.guild.id)
-    user = await User.get_or_create(user_id=person.id)
-
-    view = LayoutView(timeout=VIEW_TIMEOUT)
-
-    stock_value, share_strs = await compute_portfolio(profile)
-    portfolio_value = profile.coins + stock_value
-    share_strs = [f"🪙 {profile.coins:,}"] + share_strs
-
-    shares_display = "\n".join(share_strs)
-
-    portfolio_history = []
-    async for history in PortfolioHistory.filter("user_id = $1 ORDER BY time DESC LIMIT 13", profile.id):
-        match history.type:
-            case "d":
-                portfolio_history.append(f"📥 Deposited 🪙 {history.price:,} coins <t:{history.time}:R>")
-            case "w":
-                portfolio_history.append(f"📤 Withdrew 🪙 {history.price:,} coins <t:{history.time}:R>")
-            case "s":
-                portfolio_history.append(f"🔴 Sold {history.quantity:,}x {history.ticker} at 🪙 {history.price:,}/share <t:{history.time}:R>")
-            case "b":
-                portfolio_history.append(f"🟢 Bought {history.quantity:,}x {history.ticker} at 🪙 {history.price:,}/share <t:{history.time}:R>")
-
-    deposits = await PortfolioHistory.sum("price", "user_id = $1 AND type = $2", profile.id, "d")
-    deposits -= await PortfolioHistory.sum("price", "user_id = $1 AND type = $2", profile.id, "w")
-
-    try:
-        value_diff = (portfolio_value / deposits - 1) * 100
-    except ZeroDivisionError:
-        value_diff = 0
-    growth_emoji = "📈" if value_diff >= 0 else "📉"
-    emoji_prefix = (user.emoji + " ") if user.emoji else ""
-
-    first_lines = (f"## {emoji_prefix}{person}", f"### 🪙 {int(portfolio_value):,}", f"{growth_emoji} {value_diff:+.2f}% *(Lifetime)*")
-
-    async def refresh_portfolio(interaction):
-        await view_portfolio(interaction, person, refresh=True, hidden=False)
-
-    refresh_button = Button(label="Refresh", style=ButtonStyle.gray, emoji="🔄")
-    refresh_button.callback = refresh_portfolio
-
-    container = Container(
-        Section(*first_lines, Thumbnail(user.image)) if user.image else first_lines,
-        "===",
-        shares_display or "No portfolio",
-        "===",
-        "### Portfolio History",
-        "\n".join(portfolio_history) or "No portfolio history",
-        "===",
-        ActionRow(refresh_button),
-        accent_color=Colors.brown if not user.color else discord.Colour.from_str(user.color),
-    )
-
-    view.add_item(container)
-    if not refresh:
-        await interaction.response.send_message(view=view, ephemeral=hidden)
-    else:
-        await interaction.response.edit_message(view=view)
-
-
-@bot.tree.command(description="View your stock portfolio")
-@discord.app_commands.rename(person_id="user")
-@discord.app_commands.describe(person_id="Person to view the inventory of!", hidden="Whether the response will only be seen by you.")
-async def portfolio(message: discord.Interaction, person_id: discord.User | discord.Member | None, hidden: bool | None):
-    if not person_id:
-        person_id = message.user
-    if not hidden:
-        hidden = False
-    await view_portfolio(message, person_id, refresh=False, hidden=hidden)
-
-
-@bot.tree.command(description="the stonk market")
-async def stocks(message: discord.Interaction):
-    assert message.guild is not None
-    profile = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
-    profile.last_ran_stocks = int(time.time())
-    await profile.save()
-
-    if not profile.bp_history.strip().replace("0,0,0;", ""):
-        await message.response.send_message("your profile needs to be older than 1 cattlepass season to use this feature.", ephemeral=True)
-        return
-
-    async def deposit_pack(interaction):
-        await profile.refresh_from_db()
-        pack_name = interaction.custom_id
-        assert pack_name is not None
-        if pack_name not in ["Wooden", "Stone", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Celestial"]:
-            return
-        if profile[f"pack_{pack_name.lower()}"] < 1:
-            await interaction.response.send_message("u dont have any packs of such type", ephemeral=True)
-            return
-        profile[f"pack_{pack_name.lower()}"] -= 1
-        og = profile.coins
-        for pack in data.pack_data:
-            if pack["name"].lower() == pack_name.lower():
-                profile.coins += pack["totalvalue"]
-                break
-        await profile.save()
-        embedVar = discord.Embed(title="📥 Deposit Packs", description=f"You currently have 🪙 **{profile.coins:,}** coins.", color=Colors.brown)
-        await interaction.response.edit_message(embed=embedVar, view=deposit_msg(profile))
-        await PortfolioHistory.create(user_id=profile.id, time=int(time.time()), type="d", price=profile.coins - og)
-
-    async def deposit(interaction):
-        await profile.refresh_from_db()
-        profile.seen_deposit = True
-        embedVar = discord.Embed(title="📥 Deposit Packs", description=f"You currently have 🪙 **{profile.coins:,}** coins.", color=Colors.brown)
-        await interaction.response.send_message(embed=embedVar, view=deposit_msg(profile), ephemeral=True)
-        await profile.save()
-
-    def deposit_msg(profile):
-        view = View(timeout=VIEW_TIMEOUT)
-        empty = True
-        for pack in data.pack_data:
-            if pack["name"] not in ["Wooden", "Stone", "Bronze", "Silver", "Gold", "Platinum", "Diamond", "Celestial"]:
-                continue
-            if profile[f"pack_{pack['name'].lower()}"] < 1:
-                continue
-            empty = False
-            amount = profile[f"pack_{pack['name'].lower()}"]
-            button = Button(
-                emoji=get_emoji(pack["name"].lower() + "pack"),
-                label=f"{pack['name']} ({amount:,})",
-                style=ButtonStyle.blurple,
-                custom_id=pack["name"],
-            )
-            button.callback = deposit_pack
-            view.add_item(button)
-        if empty:
-            view.add_item(Button(label="No packs left!", disabled=True))
-        return view
-
-    async def withdraw(interaction):
-        await profile.refresh_from_db()
-        embedVar = discord.Embed(
-            title="📤 Withdraw Coins",
-            description=f"You currently have 🪙 **{profile.coins:,}** coins.\n\nYou will get {get_emoji('stonepack')} **1 Stone Pack** for every 🪙 **100** coins you withdraw.",
-            color=Colors.brown,
-        )
-        view = View(timeout=VIEW_TIMEOUT)
-        button = Button(label="Continue")
-        button.callback = send_withdrawal_modal
-        view.add_item(button)
-        await interaction.response.send_message(embed=embedVar, view=view, ephemeral=True)
-
-    async def send_withdrawal_modal(interaction):
-        await profile.refresh_from_db()
-        max_packs = max(profile.coins // 100, 0)
-        await interaction.response.send_modal(WithdrawalModal(max_packs))
-
-    class WithdrawalModal(Modal):
-        def __init__(self, max_packs):
-            super().__init__(
-                title="Withdraw...",
-                timeout=VIEW_TIMEOUT,
-            )
-
-            self.input = TextInput(
-                min_length=1,
-                max_length=5,
-                label=f"Stone packs to withdraw (max {max_packs})",
-                style=discord.TextStyle.short,
-                required=True,
-                placeholder="2",
-            )
-            self.add_item(self.input)
-
-        async def on_submit(self, interaction: discord.Interaction):
-            try:
-                packs = int(self.input.value)
-                if packs <= 0:
-                    raise ValueError
-            except Exception:
-                await interaction.response.send_message("number pls", ephemeral=True)
-                return
-
-            await profile.refresh_from_db()
-            max_packs = profile.coins // 100
-            max_packs = max(max_packs, 0)
-            if packs > max_packs:
-                await interaction.response.send_message("u dont have enough coins", ephemeral=True)
-                return
-
-            profile.coins -= packs * 100
-            profile.pack_stone += packs
-            await profile.save()
-            await PortfolioHistory.create(user_id=profile.id, time=int(time.time()), type="w", price=packs * 100)
-            await interaction.response.send_message(f"📤 You withdrew {packs} stone {plural('pack', packs)}! 🪙 -{packs * 100} coins.", ephemeral=True)
-
-    class TradeModal(Modal):
-        def __init__(self, ticker: str, trade_type: Literal["buy", "sell"], balance: int, max_quantity: int):
-            super().__init__(title=f"{trade_type.capitalize()}ing {ticker}")
-            self.ticker = ticker
-            self.trade_type = trade_type
-            self.quantity = TextInput(
-                label="Quantity",
-                placeholder=f"Shares to sell (max {max_quantity:,})"
-                if trade_type == "sell"
-                else f"Shares to buy (balance: {balance:,}; max: {max_quantity:,})",
-                min_length=1,
-                max_length=6,
-                required=True,
-                style=discord.TextStyle.short,
-            )
-            self.add_item(self.quantity)
-
-        async def on_submit(self, interaction: discord.Interaction):
-            try:
-                quantity = int(self.quantity.value)
-                if quantity <= 0:
-                    raise ValueError
-                async with transaction() as conn:
-                    total, price = await execute_stock_trade(conn, profile.id, self.ticker, quantity, self.trade_type == "buy")
-                await interaction.response.send_message(
-                    f"✅ {'Bought' if self.trade_type == 'buy' else 'Sold'} **{quantity:,}x {self.ticker}** for 🪙 **{total:,}** (🪙 {price:,}/share).",
-                    ephemeral=True,
-                )
-                await achemb(interaction, "buy_stock" if self.trade_type == "buy" else "sell_stock", "followup")
-            except (ValueError, TypeError):
-                await interaction.response.send_message("quantity must be a positive integer, and you must have enough assets", ephemeral=True)
-
-    async def buy_stock(interaction: discord.Interaction):
-        assert interaction.guild is not None
-        ticker = interaction.custom_id
-        assert ticker is not None
-        ticker = ticker.split("_")[0]
-        current_profile = await Profile.get_or_create(user_id=interaction.user.id, guild_id=interaction.guild.id)
-        if current_profile.coins < await get_stock_price(ticker):
-            view = View(timeout=VIEW_TIMEOUT)
-            btn = Button(label="Deposit", style=ButtonStyle.green)
-            btn.callback = deposit
-            view.add_item(btn)
-            await interaction.response.send_message("You don't have enough coins to buy this stock. Deposit some packs to continue!", view=view, ephemeral=True)
-            return
-        await interaction.response.send_modal(TradeModal(ticker, "buy", current_profile.coins, current_profile.coins // await get_stock_price(ticker)))
-
-    async def sell_stock(interaction: discord.Interaction):
-        assert interaction.guild is not None
-        ticker = interaction.custom_id
-        assert ticker is not None
-        ticker = ticker.split("_")[0]
-        current_profile = await Profile.get_or_create(user_id=interaction.user.id, guild_id=interaction.guild.id)
-        if current_profile[f"stock_{ticker.lower()}"] <= 0:
-            await interaction.response.send_message("You don't own any shares of this stock", ephemeral=True)
-            return
-        await interaction.response.send_modal(TradeModal(ticker, "sell", current_profile.coins, current_profile[f"stock_{ticker.lower()}"]))
-
-    async def view_stock(interaction):
-        view = LayoutView(timeout=VIEW_TIMEOUT)
-
-        stock_ticker = interaction.custom_id
-        stock = None
-        for i in data.stock_data:
-            if i["ticker"] == stock_ticker:
-                stock = i
-                break
-
-        assert stock is not None
-
-        stock_data = []
-        async for i in PriceHistory.filter("ticker = $1 AND time > $2", stock_ticker, int(time.time() - 3600 * 49)):
-            stock_data.append((i.time, i.price))
-
-        buffer, _ = await asyncio.gather(bot.loop.run_in_executor(None, graph.make_graph, stock_data, 10, 3), profile.refresh_from_db())
-        file = discord.File(fp=buffer, filename="output.png")
-
-        buy_button = Button(label="Buy", style=ButtonStyle.green, custom_id=stock_ticker + "_buy")
-        buy_button.callback = buy_stock
-        sell_button = Button(label="Sell", style=ButtonStyle.red, custom_id=stock_ticker + "_sell")
-        sell_button.callback = sell_stock
-
-        back_button = Button(style=ButtonStyle.gray, emoji="⬅️")
-        back_button.callback = go_back
-        refresh_button = Button(label="Refresh", style=ButtonStyle.gray, emoji="🔄", custom_id=stock_ticker)
-        refresh_button.callback = view_stock
-
-        icon = get_emoji(stock["emoji"])
-
-        container = Container(
-            f"## {icon} {stock['name']} ({stock['ticker']})",
-            f"Mirroring ${stock['symbol']}",
-            "===",
-            f"### Current price: 🪙 **{await get_stock_price(stock_ticker):,}**/share",
-            discord.ui.MediaGallery(discord.MediaGalleryItem(file)),
-            ActionRow(buy_button, sell_button),
-            f"You have {icon} {profile[f'stock_{stock_ticker.lower()}']:,} and 🪙 {profile.coins:,}",
-            "===",
-            ActionRow(back_button, refresh_button),
-        )
-
-        view.add_item(container)
-
-        await interaction.response.edit_message(view=view, attachments=[file])
-
-    async def main_page():
-        await profile.refresh_from_db()
-
-        view = LayoutView(timeout=VIEW_TIMEOUT)
-
-        _, share_strs = await compute_portfolio(profile)
-        share_strs = [f"🪙 {profile.coins:,}"] + share_strs
-
-        deposits = await PortfolioHistory.sum("price", "user_id = $1 AND type = $2", profile.id, "d")
-        deposits -= await PortfolioHistory.sum("price", "user_id = $1 AND type = $2", profile.id, "w")
-
-        container = Container(
-            "## 📈 Stock Market",
-            f"Buy stocks and watch the number go up!\nYour balance: 🪙 {profile.coins:,}",
-            "===",
-        )
-
-        global_stock_totals = await _get_pool().fetchrow(
-            "SELECT sum_stock_prsm, sum_stock_ctnp, sum_stock_pass, sum_stock_achs, sum_stock_rain FROM profile_sums_mv;"
-        )
-        assert global_stock_totals is not None
-
-        for item in data.stock_data:
-            button = Button(label="View", style=ButtonStyle.blurple, custom_id=item["ticker"])
-
-            button.callback = view_stock
-
-            price = await get_stock_price(item["ticker"])
-            global_shares = global_stock_totals[f"sum_stock_{item['ticker'].lower()}"]
-
-            owned = profile[f"stock_{item['ticker'].lower()}"]
-
-            container.add_item(
-                Section(
-                    f"### {get_emoji(item['emoji'])} {item['ticker']} - 🪙 {price:,}",
-                    f"Shares: {global_shares:,} globally, {owned:,} yours",
-                    button,
-                )
-            )
-
-        row = ActionRow()
-
-        button = Button(label="Deposit", style=ButtonStyle.green)
-        button.callback = deposit
-        row.add_item(button)
-
-        button = Button(label="Withdraw", style=ButtonStyle.red)
-        button.callback = withdraw
-        row.add_item(button)
-
-        button = Button(label="Your Portfolio", style=ButtonStyle.blurple)
-        button.callback = view_user_portfolio
-        row.add_item(button)
-
-        container.add_item(Separator())
-        container.add_item(row)
-        view.add_item(container)
-        return view
-
-    async def view_user_portfolio(interaction):
-        await view_portfolio(interaction, interaction.user, refresh=False, hidden=True)
-
-    async def go_back(interaction):
-        await interaction.response.edit_message(view=await main_page(), attachments=[])
-
-    await message.response.send_message(view=await main_page(), ephemeral=True)
-
-    if not profile.seen_deposit:
-        text = f"""Welcome!
-
-**Cat Bot Stock Market** has five stocks mirroring real-world token prices. To buy and sell stocks you use :coin: **coins**, which you can get by depositing {get_emoji("goldpack")} __Packs__. You can withdraw :coin: **coins** back into __Packs__.
-
-Click `Deposit` to start."""
-        await message.followup.send(text, ephemeral=True)
-
-
 @bot.tree.command(description="cat prisms are a special power up")
 @discord.app_commands.describe(person="Person to view the prisms of")
 async def prism(message: discord.Interaction, person: discord.User | discord.Member | None = None):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
+
+    if message.type != discord.InteractionType.application_command:
+        person = message.user
 
     icon = get_emoji("prism")
     page_number = 0
@@ -6250,9 +6887,6 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
         global_boost = 0.06 * math.log(2 * total_count + 1)
         user_boost = round((global_boost + 0.05 * math.log(2 * user_count + 1)) * 100, 3)
         prism_texts = []
-
-        if person_id == message.user and user_count != 0:
-            await achemb(message, "prism", "followup")
 
         order_map = {name: index for index, name in enumerate(prism_names)}
         prisms = all_prisms if not person else user_prisms
@@ -6275,46 +6909,54 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
         assert interaction.guild is not None
         assert message.guild is not None
 
-        if await Prism.count("guild_id = $1", interaction.guild.id) >= len(prism_names):
-            await interaction.response.send_message("This server has reached the prism limit.", ephemeral=True)
+        try:
+            async with transaction() as conn:
+                # the upsert locks this guild's server row, so crafts in the same guild run one at a time
+                await Server.get_or_create(conn, server_id=interaction.guild.id)
+                if await Prism.count("guild_id = $1", interaction.guild.id, connection=conn) >= len(prism_names):
+                    await interaction.response.send_message("This server has reached the prism limit.", ephemeral=True)
+                    return
+
+                # determine the next name
+                selected_name = None
+                for selected_name in prism_names:
+                    if not await Prism.get_or_none(guild_id=message.guild.id, name=selected_name, connection=conn):
+                        break
+
+                if youngest_prism := await Prism.collect("guild_id = $1 ORDER BY time DESC LIMIT 1", message.guild.id, connection=conn):
+                    selected_time = max(round(time.time()), youngest_prism[0].time + 1)
+                else:
+                    selected_time = round(time.time())
+
+                if (
+                    not selected_name
+                    or await Prism.get_or_none(guild_id=message.guild.id, name=selected_name, connection=conn)
+                    or await Prism.count("guild_id = $1", message.guild.id, connection=conn) >= len(prism_names)
+                ):
+                    await interaction.response.send_message("This server has reached the prism limit.", ephemeral=True)
+                    return
+
+                # actually take away cats
+                user = await Profile.get_or_create(conn, guild_id=interaction.guild.id, user_id=interaction.user.id)
+                for i in cattypes:
+                    if user["cat_" + i] < 1:
+                        await interaction.response.send_message("You don't have enough cats. Nice try though.", ephemeral=True)
+                        return
+                    user["cat_" + i] -= 1
+
+                # create the prism
+                await Prism.create(
+                    conn,
+                    guild_id=interaction.guild.id,
+                    user_id=interaction.user.id,
+                    creator=interaction.user.id,
+                    time=selected_time,
+                    name=selected_name,
+                )
+                await user.save()
+        except asyncpg.UniqueViolationError:
+            await interaction.response.send_message("Duplicate detected, try again.", ephemeral=True)
             return
-
-        # determine the next name
-        selected_name = None
-        for selected_name in prism_names:
-            if not await Prism.get_or_none(guild_id=message.guild.id, name=selected_name):
-                break
-
-        if (
-            not selected_name
-            or await Prism.get_or_none(guild_id=message.guild.id, name=selected_name)
-            or await Prism.count("guild_id = $1", message.guild.id) >= len(prism_names)
-        ):
-            await interaction.response.send_message("This server has reached the prism limit.", ephemeral=True)
-            return
-
-        if youngest_prism := await Prism.collect("guild_id = $1 ORDER BY time DESC LIMIT 1", message.guild.id):
-            selected_time = max(round(time.time()), youngest_prism[0].time + 1)
-        else:
-            selected_time = round(time.time())
-
-        # actually take away cats
-        user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
-        for i in cattypes:
-            if user["cat_" + i] < 1:
-                await interaction.response.send_message("You don't have enough cats. Nice try though.", ephemeral=True)
-                return
-            user["cat_" + i] -= 1
-
-        # create the prism
-        await Prism.create(
-            guild_id=interaction.guild.id,
-            user_id=interaction.user.id,
-            creator=interaction.user.id,
-            time=selected_time,
-            name=selected_name,
-        )
-        await user.save()
 
         log_stats("prism_craft", {"name": selected_name})
 
@@ -6340,17 +6982,21 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
 
         unknown_suffix = ""
         if unknowns:
-            unknown_suffix = f" + {unknowns} unknown cat {plural('type', unknowns)} (see /catalogue)"
+            unknown_suffix = f"{unknowns} unknown cat {plural('type', unknowns)} (see /catalogue)"
 
-        if len(missing_cats) == 0:
+        if len(missing_cats) == 0 and unknowns == 0:
             view = View(timeout=VIEW_TIMEOUT)
             confirm_button = Button(label="Craft!", style=ButtonStyle.blurple, emoji=icon)
             confirm_button.callback = confirm_craft
-            description = "The crafting recipe is __ONE of EVERY cat type__.\nContinue crafting?"
+            description = """The crafting recipe is __ONE of EVERY cat type__.
+If you craft a prism, you will ***lose*** one of every cat type in the proccess. Still continue?"""
         else:
             view = View(timeout=VIEW_TIMEOUT)
             confirm_button = Button(label="Not enough cats!", style=ButtonStyle.red, disabled=True)
-            description = "The crafting recipe is __ONE of EVERY cat type__.\nYou are missing " + "".join(missing_cats) + unknown_suffix
+            emojis_string = "".join(missing_cats)
+            if emojis_string and unknown_suffix:
+                unknown_suffix = " + " + unknown_suffix
+            description = "The crafting recipe is __ONE of EVERY cat type__.\nYou are missing " + emojis_string + unknown_suffix
 
         view.add_item(confirm_button)
         await interaction.response.send_message(description, view=view, ephemeral=True)
@@ -6365,20 +7011,27 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
         else:
             assert wanted_page is not None
             page_number = int(wanted_page)
-        await interaction.response.edit_message(view=gen_page())
+        await interaction.response.edit_message(view=await gen_page())
 
-    def gen_page() -> LayoutView:
+    async def gen_page() -> LayoutView:
+        assert message.guild is not None
         target = "" if not person else f" {person_id.name}'s"
 
         view = LayoutView(timeout=VIEW_TIMEOUT)
 
+        profile = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
+        view.add_item(await nav_row(profile, "🎒"))
+        view.add_item(await inventory_row(profile, "prism"))
+
         last_page = max(0, (len(prism_texts) - 1) // 26)
-        buttons = [
-            Button(emoji="⏪", disabled=bool(page_number == 0), custom_id="first"),
-            Button(emoji="⬅️", disabled=bool(page_number == 0), custom_id=str(page_number - 1)),
-            Button(emoji="➡️", disabled=bool(page_number >= last_page), custom_id=str(page_number + 1)),
-            Button(emoji="⏩", disabled=bool(page_number >= last_page), custom_id="last"),
-        ]
+        buttons = []
+        if last_page > 0:
+            if last_page > 1:
+                buttons.append(Button(emoji="⏪", disabled=bool(page_number == 0), custom_id="first"))
+            buttons.append(Button(emoji="⬅️", disabled=bool(page_number == 0), custom_id=str(page_number - 1)))
+            buttons.append(Button(emoji="➡️", disabled=bool(page_number >= last_page), custom_id=str(page_number + 1)))
+            if last_page > 1:
+                buttons.append(Button(emoji="⏩", disabled=bool(page_number >= last_page), custom_id="last"))
         for button in buttons:
             button.callback = change_page
 
@@ -6393,7 +7046,9 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
                 person_id = person
             assert person_id is not None
             total_count, user_count, global_boost, user_boost, prism_texts = await regen_texts()
-            await interaction.response.edit_message(view=gen_page())
+            await interaction.response.edit_message(view=await gen_page())
+            if person_id == message.user and user_count != 0:
+                await achemb(interaction, "prism", "followup")
 
         if person:
             user_select = discord.ui.UserSelect(placeholder="Filter by owner...", min_values=0, max_values=1, default_values=[person])
@@ -6404,66 +7059,180 @@ async def prism(message: discord.Interaction, person: discord.User | discord.Mem
         craft_button = Button(label="Craft!", style=ButtonStyle.blurple, emoji=icon)
         craft_button.callback = craft_prism
 
-        embed = Container(
+        components = [
             Section(f"## {icon}{target} Cat Prisms", craft_button),
-            "Prisms are a tradeable power-up which occasionally bumps cat rarity up by one. Each prism crafted gives the entire server an increased chance to get upgraded, plus additional chance for prism owner.",
+            (
+                "Prisms are a tradeable power-up which occasionally bumps cat rarity up by one. "
+                "Each prism crafted gives the entire server an increased chance to get upgraded, plus additional chance for prism owner."
+            ),
             "\n".join(prism_texts[page_number * 26 : (page_number + 1) * 26]),
-            f"-# Server Prisms: {total_count} | Boost Chance: {round(global_boost * 100, 3)}%\n-# {person_id.name}'s Prisms: {user_count} | Boost Chance: {user_boost}%",
+            f"""-# Server Prisms: {total_count} | Boost Chance: {round(global_boost * 100, 3)}%
+-# {person_id.name}'s Prisms: {user_count} | Boost Chance: {user_boost}%""",
             "===",
-            ActionRow(*buttons),
-            ActionRow(user_select),
-        )
+        ]
+        if buttons:
+            components.append(ActionRow(*buttons))
+        components.append(ActionRow(user_select))
 
-        view.add_item(embed)
+        view.add_item(Container(*components))
 
         return view
 
     total_count, user_count, global_boost, user_boost, prism_texts = await regen_texts()
-    await message.response.send_message(view=gen_page())
+    await send_or_edit(message, view=await gen_page())
+    if person_id == message.user and user_count != 0:
+        await achemb(message, "prism", "followup", message.user)
 
 
-@bot.tree.command(description="Pong")
-async def ping(message: discord.Interaction):
-    assert message.guild is not None
+@bot.tree.command(description="do cats even eat apples")
+async def snake(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
+    snake_data = await Snake.get_or_create(id=1)
 
-    try:
-        latency = round(bot.latency * 1000)
-    except Exception:
-        latency = "infinite"
-    if latency == 0:
-        # probably using gateway proxy, try fetching latency from metrics
-        shard_latency = 0
-        try:
-            async with aiohttp.ClientSession() as session, session.get("http://localhost:7878/metrics") as response:
-                data = await response.text()
-                total_latencies = 0
-                total_shards = 0
-                for line in data.split("\n"):
-                    if line.startswith("gateway_shard_latency{shard="):
-                        if "NaN" in line:
-                            continue
-                        if f'shard="{message.guild.shard_id}"' in line:
-                            shard_latency = int(float(line.split(" ")[1]) * 1000)
-                        try:
-                            total_latencies += float(line.split(" ")[1])
-                            total_shards += 1
-                        except Exception:
-                            pass
-                latency = round((total_latencies / total_shards) * 1000)
-        except Exception:
-            pass
-        postfix = ""
-        if shard_latency:
-            postfix = f"\nthe neuron for this server has a delay of {shard_latency} ms {get_emoji('staring_cat')}{get_emoji('staring_cat')}"
-        await message.response.send_message(f"🏓 cat has global brain delay of {latency} ms {get_emoji('staring_cat')}{postfix}")
-    else:
-        await message.response.send_message(f"🏓 cat has brain delay of {latency} ms {get_emoji('staring_cat')}")
+    async def toggle_dms(interaction: discord.Interaction) -> None:
+        assert interaction.guild is not None
+        user = await User.get_or_create(user_id=interaction.user.id)
+        if user.snake_dms:
+            user.snake_dms = False
+            await interaction.response.send_message("You will no longer get DMs whenever the snake moves.", ephemeral=True)
+        else:
+            user.snake_dms = True
+            await interaction.response.send_message("You will now get a DM whenever the snake moves. (only if you voted in the last hour)", ephemeral=True)
+        await user.save()
 
+    async def vote_direction(interaction: discord.Interaction) -> None:
+        assert interaction.guild is not None
+        direction = interaction.custom_id
 
-@bot.tree.command(description="the most useful command ever")
-async def bruh(message: discord.Interaction):
-    await message.response.defer()
-    await message.delete_original_response()
+        await snake_data.refresh_from_db()
+        if not snake_data.active or snake_data[f"votes_{direction}"] < 0:
+            await interaction.response.edit_message(view=await gen_main())
+            await interaction.followup.send("you voted on an outdated overview. please vote again.", ephemeral=True)
+            return
+
+        profile = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
+        if profile.voted_snake:
+            await interaction.response.send_message("you already voted", ephemeral=True)
+            return
+
+        profile.voted_snake = True
+        await profile.save()
+        snake_data[f"votes_{direction}"] += 1
+        await snake_data.save()
+
+        await interaction.response.edit_message(view=await gen_main())
+
+        await achemb(interaction, "snaker", "followup")
+
+    async def gen_main():
+        assert message.guild is not None
+        await snake_data.refresh_from_db()
+
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+        view.add_item(await nav_row(profile, "🧩"))
+        view.add_item(minigame_row("🍎"))
+
+        embed = Container(f"## {get_emoji('staring_cat')} snake", f"next update <t:{snake_data.next_update}:R>")
+
+        board = [["⬛"] * 8 for _ in range(8)]
+
+        apple_y, apple_x = (snake_data.apple // 10, snake_data.apple % 10)
+        board[apple_y][apple_x] = "🍎"
+
+        head_emoji = "staring_cat"
+        if snake_data.dead:
+            head_emoji = "💀"
+        elif not snake_data.active:
+            head_emoji = "insane"
+
+        def pos(piece: int) -> tuple[int, int]:
+            return (piece // 10, piece % 10)
+
+        tail_emojis = {-10: "snake_u", 10: "snake_d", 1: "snake_r", -1: "snake_l"}
+        corner_emojis = {-11: "snake_ul", 9: "snake_dl", -9: "snake_ur", 11: "snake_dr"}
+
+        for i, piece in enumerate(snake_data.pieces):
+            y, x = pos(piece)
+            if i == len(snake_data.pieces) - 1:
+                # head
+                emoji_name = head_emoji
+            elif i == 0:
+                # tail
+                ny, nx = pos(snake_data.pieces[i + 1])
+                dy, dx = ny - y, nx - x
+                emoji_name = tail_emojis[(dy * 10) + dx]
+            else:
+                # body
+                dirs = 0
+                change = 0
+                for other in (snake_data.pieces[i - 1], snake_data.pieces[i + 1]):
+                    oy, ox = pos(other)
+                    if oy != y:
+                        change = -10 if oy < y else 10
+                    if ox != x:
+                        change = -1 if ox < x else 1
+                    dirs += change
+
+                if dirs in corner_emojis:
+                    # corner
+                    emoji_name = corner_emojis[dirs]
+                else:
+                    # straight
+                    emoji_name = "snake_v" if abs(change) == 10 else "snake_h"
+
+            board[y][x] = get_emoji(emoji_name)
+
+        embed.add_item(TextDisplay("\n".join("".join(row) for row in board)))
+
+        vote_results = {"⬆️": snake_data.votes_up, "⬇️": snake_data.votes_down, "⬅️": snake_data.votes_left, "➡️": snake_data.votes_right}
+        first, second, _, fourth = sorted(vote_results.items(), key=lambda item: item[1], reverse=True)
+        if first[1] <= 0 or first[1] <= second[1] * 1.15:
+            # tie
+            winner = fourth[0]
+        else:
+            # no tie
+            winner = first[0]
+
+        embed.add_item(
+            TextDisplay(
+                f"""Snake moves every hour following the most voted option.
+Each move, a random option will be disabled.
+In case top 2 are within 15% of each other, the disabled move will be used instead.
+Currently winning: {winner}"""
+            )
+        )
+
+        arrows = {"up": "⬆️", "down": "⬇️", "left": "⬅️", "right": "➡️"}
+        if snake_data.active:
+            row = ActionRow()
+            for direction in ["up", "down", "left", "right"]:
+                dir_votes = snake_data[f"votes_{direction}"]
+                btn = Button(
+                    emoji=arrows[direction],
+                    label=f"({dir_votes:,})" if dir_votes >= 0 else "(disabled)",
+                    disabled=dir_votes < 0,
+                    style=ButtonStyle.gray,
+                    custom_id=direction,
+                )
+                btn.callback = vote_direction
+                row.add_item(btn)
+            embed.add_item(row)
+        elif snake_data.dead:
+            embed.add_item(TextDisplay("u dead"))
+        else:
+            embed.add_item(TextDisplay("GG HOLY SHIT"))
+        view.add_item(embed)
+
+        button = Button(emoji="🔄", label="Refresh", style=ButtonStyle.blurple, custom_id="refresh:snake")
+        button.callback = as_button_callback(snake.callback)
+        button2 = Button(emoji="🔔", label="Toggle Move DMs", style=ButtonStyle.blurple)
+        button2.callback = toggle_dms
+        view.add_item(ActionRow(button, button2))
+        return view
+
+    await send_or_edit(message, view=await gen_main())
 
 
 @bot.tree.command(description="play a relaxing game of tic tac toe (ttt)")
@@ -6475,6 +7244,7 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
     players = [message.user, person]
     random.shuffle(players)
     bot_is_playing = person == bot.user
+    bot_turn_in_progress = False
     current_turn = 0
 
     def check_win(board: list[Literal["❌", "⭕"] | None]) -> list[int]:
@@ -6556,7 +7326,7 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
         return best_move
 
     async def finish_turn(interaction: discord.Interaction) -> None:
-        nonlocal do_edit, current_turn
+        nonlocal do_edit, current_turn, bot_turn_in_progress
 
         view = LayoutView(timeout=VIEW_TIMEOUT)
         wins = check_win(board)
@@ -6574,16 +7344,17 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
         game_over = wins != [-1] or tie
 
         second_line = ""
+        end_winner = None
         if wins != [-1]:
             if board[wins[0]] == "❌":
                 second_line = f"{players[0].mention} (X) won!"
-                await end_game(0)
+                end_winner = 0
             elif board[wins[0]] == "⭕":
                 second_line = f"{players[1].mention} (O) won!"
-                await end_game(1)
+                end_winner = 1
         elif tie:
             second_line = "its a tie!"
-            await end_game(-1)
+            end_winner = -1
         else:
             second_line = f"{players[current_turn].mention}'s turn ({'X' if current_turn == 0 else 'O'})"
 
@@ -6615,13 +7386,25 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
             await interaction.response.send_message(view=view)
             do_edit = True
 
-        if bot_is_playing and players[current_turn].bot and wins == [-1] and not tie:
+        if end_winner is not None:
+            await end_game(end_winner, interaction)
+
+        if not bot_is_playing or not players[current_turn].bot or wins != [-1] or tie or bot_turn_in_progress:
+            return
+
+        bot_turn_in_progress = True
+        try:
             await asyncio.sleep(1)
+            if not players[current_turn].bot or check_win(board) != [-1]:
+                return
             best_move = get_best_move(board)
-            if best_move is not None:
-                board[best_move] = "❌" if current_turn == 0 else "⭕"
-                current_turn = 1 - current_turn
-                await finish_turn(interaction)
+            if best_move is None:
+                return
+            board[best_move] = "❌" if current_turn == 0 else "⭕"
+            current_turn = 1 - current_turn
+        finally:
+            bot_turn_in_progress = False
+        await finish_turn(interaction)
 
     async def play(interaction: discord.Interaction) -> None:
         nonlocal current_turn
@@ -6637,7 +7420,7 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
         current_turn = 1 - current_turn
         await finish_turn(interaction)
 
-    async def end_game(winner: int) -> None:
+    async def end_game(winner: int, interaction: discord.Interaction) -> None:
         assert message.guild is not None
 
         if players[0] == players[1]:
@@ -6651,142 +7434,25 @@ async def tictactoe(message: discord.Interaction, person: discord.Member):
         users[1].ttt_played += 1
         if winner != -1:
             users[winner].ttt_won += 1
-            await achemb(message, "ttt_win", "followup", players[winner])
+            await achemb(interaction, "ttt_win", "followup", players[winner])
         else:
             users[0].ttt_draws += 1
             users[1].ttt_draws += 1
             if players[0] == bot.user:
-                await progress(message, users[1], "ttc")
+                await progress(interaction, users[1], "ttc")
             if players[1] == bot.user:
-                await progress(message, users[0], "ttc")
+                await progress(interaction, users[0], "ttc")
         await users[0].save()
         await users[1].save()
 
     await finish_turn(message)
 
 
-@bot.tree.command(description="dont select a person to make an everyone vs you game")
-@discord.app_commands.describe(person="Who do you want to play with?")
-async def rps(message: discord.Interaction, person: discord.Member | None = None):
-    clean_name = message.user.name.replace("_", "\\_")
-    picks = {"Rock": [], "Paper": [], "Scissors": []}
-    mappings = {"Rock": ["Paper", "Rock", "Scissors"], "Paper": ["Scissors", "Paper", "Rock"], "Scissors": ["Rock", "Scissors", "Paper"]}
-    vs_picks = {}
-    players = []
-
-    async def pick(interaction: discord.Interaction) -> None:
-        nonlocal players
-        assert bot.user is not None
-
-        if person and interaction.user.id not in [message.user.id, person.id]:
-            await do_funny(interaction)
-            return
-
-        assert interaction.custom_id is not None
-        thing = interaction.custom_id
-        if person or interaction.user != message.user:
-            if interaction.user.id in players:
-                return
-            if person:
-                vs_picks[interaction.user.name.replace("_", "\\_")] = thing
-            else:
-                picks[thing].append(interaction.user.name.replace("_", "\\_"))
-            players.append(interaction.user.id)
-            if person and person.id == bot.user.id:
-                players.append(bot.user.id)
-                vs_picks[bot.user.name.replace("_", "\\_")] = mappings[thing][0]
-            if not person or len(players) == 1:
-                await interaction.response.edit_message(content=f"Players picked: {len(players)}")
-                return
-
-        result = mappings[thing]
-
-        if not person:
-            description = f"{clean_name} picked: __{thing}__\n\n"
-            for num, i in enumerate(["Winners", "Tie", "Losers"]):
-                if picks[result[num]]:
-                    peoples = "\n".join(picks[result[num]])
-                else:
-                    peoples = "No one"
-                description += f"**{i}** ({result[num]})\n{peoples}\n\n"
-        else:
-            description = f"{clean_name} picked: __{vs_picks[clean_name]}__\n\n{clean_name_2} picked: __{vs_picks[clean_name_2]}__\n\n"
-            result = mappings[vs_picks[clean_name]].index(vs_picks[clean_name_2])
-            if result == 0:
-                description += f"**Winner**: {clean_name_2}!"
-            elif result == 1:
-                description += "It's a **Tie**!"
-            else:
-                description += f"**Winner**: {clean_name}!"
-
-        embed = discord.Embed(
-            title=f"{clean_name_2} vs {clean_name}",
-            description=description,
-            color=Colors.brown,
-        )
-        await interaction.response.edit_message(content=None, embed=embed, view=None)
-
-    if person:
-        clean_name_2 = person.name.replace("_", "\\_")
-    else:
-        clean_name_2 = "Rock Paper Scissors"
-
-    if person:
-        description = "Pick what to play!"
-    else:
-        description = "Any amount of users can play. The game ends when the person who ran the command picks. Max time is 24 hours."
-    embed = discord.Embed(
-        title=f"{clean_name_2} vs {clean_name}",
-        description=description,
-        color=Colors.brown,
-    )
-    view = View(timeout=24 * 3600)
-    for i in ["Rock", "Paper", "Scissors"]:
-        button = Button(label=i, custom_id=i)
-        button.callback = pick
-        view.add_item(button)
-    await message.response.send_message("Players picked: 0", embed=embed, view=view)
-
-
-@bot.tree.command(description="you feel like making cookies")
-async def cookie(message: discord.Interaction):
-    assert message.guild is not None
-    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-
-    async def bake(interaction: discord.Interaction) -> None:
-        nonlocal user
-        assert message.guild is not None
-        if interaction.user != message.user:
-            await do_funny(interaction)
-            return
-        try:
-            user = await Profile.get(["cookies", "misc_quest"], guild_id=message.guild.id, user_id=message.user.id)
-            user.cookies += 1
-            await user.save()
-        except (AttributeError, LookupError):
-            await interaction.response.edit_message(content="...", view=None)
-            return
-        btn = view.children[0]
-        assert isinstance(btn, Button)
-        btn.label = f"{user.cookies:,}"
-        await interaction.response.edit_message(view=view)
-        if user.cookies < 5:
-            await achemb(interaction, "cookieclicker", "followup")
-        if 5100 > user.cookies >= 5000:
-            await achemb(interaction, "cookiesclicked", "followup")
-        if user.misc_quest.strip() == "cookie":
-            await progress(message, user, "cookie")
-
-    view = View(timeout=VIEW_TIMEOUT)
-    button = Button(emoji="🍪", label=f"{user.cookies:,}", style=ButtonStyle.blurple)
-    button.callback = bake
-    view.add_item(button)
-    await message.response.send_message(view=view)
-
-
 @bot.tree.command(description="yeah i made this solely so i could name it catfishing")
 async def fish(message: discord.Interaction):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     profile = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
 
     async def go_fishing(interaction: discord.Interaction) -> None:
@@ -6822,10 +7488,10 @@ async def fish(message: discord.Interaction):
         if profile.fish_rod_durability > 0:
             mult = data.fishing_upgrades["rod"][profile.fish_rod_level]["value"]
             used_rod = True
-        for _ in range(random.randint(int(1000 * mult), int(3000 * mult))):
+        for _ in range(random.randint(int(100 * mult), int(300 * mult))):
             if (interaction.guild.id, interaction.user.id) not in fish_lock:
                 fish_lock.add((interaction.guild.id, interaction.user.id))
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
 
         fish_caught = False
 
@@ -6879,7 +7545,8 @@ async def fish(message: discord.Interaction):
                 usage_suffix = "\n-# Used: " + usage_suffix
             view.add_item(
                 TextDisplay(
-                    f"You caught a {get_emoji(fishtype.lower() + 'fish')} {fishtype} fish and got 🪙 {coins_gained:,} coins (now {profile.fish_coins:,})!{usage_suffix}"
+                    f"You caught a {get_emoji(fishtype.lower() + 'fish')} {fishtype} fish and got 🪙 {coins_gained:,} coins (now {profile.fish_coins:,})!"
+                    + usage_suffix
                 )
             )
             view.add_item(ActionRow(button, main_button))
@@ -6899,9 +7566,9 @@ async def fish(message: discord.Interaction):
 
             fish_lock.discard((interaction.guild.id, interaction.user.id))
 
-            await progress(message, profile, "fish")
+            await progress(interaction, profile, "fish")
 
-        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view = LayoutView(timeout=10)
         button = Button(label="Pull!", style=ButtonStyle.blurple)
         button.callback = pull_fish
 
@@ -6913,6 +7580,7 @@ async def fish(message: discord.Interaction):
         await asyncio.sleep(5)
 
         if not fish_caught:
+            fish_caught = True
             await profile.refresh_from_db()
             used_clover = False
             if used_bait:
@@ -6949,7 +7617,7 @@ async def fish(message: discord.Interaction):
     async def show_main(interaction: discord.Interaction) -> None:
         if interaction.user != message.user:
             return await do_funny(interaction)
-        await interaction.response.edit_message(view=main_view())
+        await interaction.response.edit_message(view=await main_view())
 
     async def upgrade_upgrade(interaction: discord.Interaction) -> None:
         if interaction.user != message.user:
@@ -7008,8 +7676,10 @@ async def fish(message: discord.Interaction):
         modal.on_submit = durability_callback
         await interaction.response.send_modal(modal)
 
-    def main_view() -> LayoutView:
+    async def main_view() -> LayoutView:
         view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(profile, "🧩"))
+        view.add_item(minigame_row("🐟"))
 
         button = Button(emoji="🎣", label="Cast", style=ButtonStyle.blurple)
         button.callback = go_fishing
@@ -7030,7 +7700,7 @@ async def fish(message: discord.Interaction):
                 btn.callback = upgrade_upgrade
                 buttons.append(btn)
 
-            btn = Button(label="add...", style=ButtonStyle.blurple, custom_id=upgrade + "_durability")
+            btn = Button(label="add durability...", style=ButtonStyle.blurple, custom_id=upgrade + "_durability")
             btn.callback = durability_upgrade
             buttons.append(btn)
 
@@ -7039,25 +7709,17 @@ async def fish(message: discord.Interaction):
                 "## 🐟 catfishing",
                 f"🪙 fish coins: {profile.fish_coins:,}\ntotal fish caught: {profile.fish_caught:,}\nyour rarest fish: {rarest_fish}",
                 "===",
-                "### 🎣 fishing rod (speed)",
-                Section(
-                    f"level: **{profile.fish_rod_level:,}** ({data.fishing_upgrades['rod'][profile.fish_rod_level]['value']}x fishing duration)", buttons[0]
-                ),
-                Section(f"durability: **{profile.fish_rod_durability:,}**", buttons[1]),
+                f"### 🎣 fishing rod lvl {profile.fish_rod_level:,} - {data.fishing_upgrades['rod'][profile.fish_rod_level]['value']}x fishing duration "
+                f"({profile.fish_rod_durability:,} durability)",
+                ActionRow(buttons[0], buttons[1]),
                 "===",
-                "### 🍥 bait (rarity)",
-                Section(
-                    f"level: **{profile.fish_bait_level:,}** (best of {data.fishing_upgrades['bait'][profile.fish_bait_level]['value']} rarities)",
-                    buttons[2],
-                ),
-                Section(f"durability: **{profile.fish_bait_durability:,}**", buttons[3]),
+                f"### 🍥 bait lvl {profile.fish_bait_level:,} - best of {data.fishing_upgrades['bait'][profile.fish_bait_level]['value']} rarities "
+                f"({profile.fish_bait_durability:,} durability)",
+                ActionRow(buttons[2], buttons[3]),
                 "===",
-                "### 🍀 clover (money)",
-                Section(
-                    f"level: **{profile.fish_clover_level:,}** ({data.fishing_upgrades['clover'][profile.fish_clover_level]['value']}x coins on sell)",
-                    buttons[4],
-                ),
-                Section(f"durability: **{profile.fish_clover_durability:,}**", buttons[5]),
+                f"### 🍀 clover lvl {profile.fish_clover_level:,} - {data.fishing_upgrades['clover'][profile.fish_clover_level]['value']}x coins on sell "
+                f"({profile.fish_clover_durability:,} durability)",
+                ActionRow(buttons[4], buttons[5]),
                 "===",
                 "-# upgrades temporarily deactivate (act as lvl 0) if they run out of durability",
             )
@@ -7065,7 +7727,7 @@ async def fish(message: discord.Interaction):
         view.add_item(ActionRow(button))
         return view
 
-    await message.response.send_message(view=main_view())
+    await send_or_edit(message, view=await main_view())
 
 
 @bot.tree.command(description="donate (give) cats now")
@@ -7121,14 +7783,8 @@ async def gift(
             key = f"cat_{gift_type}"
             thing = f"{gift_type} cat"
         elif gift_type.lower() in [i["name"].lower() for i in data.pack_data]:
-            key = f"pack_{gift_type.lower()}"
+            key = pack_field(gift_type)
             thing = f"{gift_type.capitalize()} pack"
-            if not user.bp_history.strip().replace("0,0,0;", ""):
-                await message.response.send_message("your profile needs to be older than 1 cattlepass season to gift packs.", ephemeral=True)
-                return
-        elif gift_type.lower() == "scratchcards":
-            key = "scratchcards"
-            thing = "Scratchcard"
         elif gift_type.lower() in CURRENCIES:
             key = CURRENCIES[gift_type.lower()]["field"]
             thing = CURRENCIES[gift_type.lower()]["label"]
@@ -7146,6 +7802,8 @@ async def gift(
             user[key] -= amount
             reciever[key] += amount
             if key.startswith("cat_"):
+                assert isinstance(user, Profile)
+                assert isinstance(reciever, Profile)
                 user.cats_gifted += amount
                 reciever.cat_gifts_recieved += amount
             await user.save()
@@ -7181,7 +7839,7 @@ async def gift(
 
             await interaction.response.edit_message(view=None)
             await interaction.followup.send(f"You paid the tax of {tax_amount:,} {gift_type} {plural('cat', tax_amount)}!")
-            await achemb(message, "good_citizen", "followup")
+            await achemb(interaction, "good_citizen", "followup")
             if user[f"cat_{gift_type}"] < 0:
                 bot.loop.create_task(debt_cutscene(interaction, user))
 
@@ -7192,7 +7850,7 @@ async def gift(
 
             await interaction.response.edit_message(view=None)
             await interaction.followup.send(f"You evaded the tax of {tax_amount:,} {gift_type} {plural('cat', tax_amount)}.")
-            await achemb(message, "secret", "followup")
+            await achemb(interaction, "secret", "followup")
 
         button = Button(label="Pay 20% tax", style=ButtonStyle.green)
         button.callback = pay
@@ -7257,7 +7915,7 @@ async def trade(message: discord.Interaction, other_user: discord.User):
     assert message.guild is not None
 
     class TradeUser:
-        def __init__(self, user: discord.abc.User, profile: Profile, global_user: User) -> None:
+        def __init__(self, user: discord.abc.User | discord.Member, profile: Profile, global_user: User) -> None:
             assert bot.user is not None
             self.user = user
             self.profile = profile
@@ -7269,7 +7927,6 @@ async def trade(message: discord.Interaction, other_user: discord.User):
             self.gives_packs = {}
             self.gives_rain = 0
             self.gives_prisms = []
-            self.gives_scratchcards = 0
             for currency_name in CURRENCIES:
                 setattr(self, currency_attr(currency_name), 0)
 
@@ -7313,149 +7970,126 @@ async def trade(message: discord.Interaction, other_user: discord.User):
         active_user.accept = not active_user.accept
 
         embed, view = await gen_embed()
-        await interaction.response.edit_message(embed=embed, view=view)
-
-        if active_user == person1 and active_user.accept and person2.user == bot.user:
-            await achemb(message, "desperate", "followup")
 
         if person1.accept and person2.accept and not blackhole:
             # accepted!!
             blackhole = True
+            assert interaction.guild is not None
 
-            # verify
             fail = False
+            cat_count = 0
+            async with transaction() as conn:
+                person1.profile = await Profile.get_or_create(conn, guild_id=interaction.guild.id, user_id=person1.user.id)
+                person2.profile = await Profile.get_or_create(conn, guild_id=interaction.guild.id, user_id=person2.user.id)
+                person1.global_user = await User.get_or_create(conn, user_id=person1.user.id)
+                person2.global_user = await User.get_or_create(conn, user_id=person2.user.id)
 
-            async def fetch_all_prisms() -> dict[str, Prism]:
-                assert interaction.guild is not None
-                if not (prism_names := person1.gives_prisms + person2.gives_prisms):
-                    return {}
-                return {
-                    p.name: p
-                    async for p in Prism.filter(
-                        "guild_id = $1 AND name = ANY($2)",
+                prism_names = person1.gives_prisms + person2.gives_prisms
+                temp_prisms: dict[str, Prism] = {}
+                if prism_names:
+                    prism_rows = await conn.fetch(
+                        "SELECT * FROM prism WHERE guild_id = $1 AND name = ANY($2) ORDER BY id FOR UPDATE",
                         interaction.guild.id,
                         prism_names,
-                        refetch=False,
                     )
-                }
+                    temp_prisms = {r["name"]: Prism(r, connection=conn) for r in prism_rows}
 
-            tasks: list[Awaitable[object]] = [
-                person1.profile.refresh_from_db(),
-                person2.profile.refresh_from_db(),
-                person1.global_user.refresh_from_db(),
-                person2.global_user.refresh_from_db(),
-            ]
-            fetch_prisms_task = None
-            if person1.gives_prisms or person2.gives_prisms:
-                fetch_prisms_task = bot.loop.create_task(fetch_all_prisms())
-                tasks.append(fetch_prisms_task)
+                for user in [person1, person2]:
+                    for item, amount in user.gives_cats.items():
+                        if user.profile[f"cat_{item}"] < amount:
+                            fail = f"You don't have enough {item} cats!"
+                    for item, amount in user.gives_packs.items():
+                        if user.profile[pack_field(item)] < amount:
+                            fail = f"You don't have enough {item} packs!"
+                    if user.global_user.rain_minutes < user.gives_rain:
+                        fail = "You don't have enough rain!"
+                    for currency_name, currency_info in CURRENCIES.items():
+                        if user.profile[currency_info["field"]] < getattr(user, currency_attr(currency_name)):
+                            fail = f"You don't have enough {currency_name}!"
+                    for prism in user.gives_prisms:
+                        if prism not in temp_prisms:
+                            fail = f"Prism {prism} not found!"
+                        elif temp_prisms[prism].user_id != user.user.id:
+                            fail = f"You don't own prism {prism}!"
 
-            await asyncio.gather(*tasks)
+                if fail:
+                    await interaction.response.edit_message(content=fail, embed=None, view=None)
+                    return
 
-            temp_prisms = fetch_prisms_task.result() if fetch_prisms_task else {}
+                for giver in [person1, person2]:
+                    getter = person2 if giver == person1 else person1
+                    for item, amount in giver.gives_cats.items():
+                        giver.profile[f"cat_{item}"] -= amount
+                        getter.profile[f"cat_{item}"] += amount
+                        cat_count += amount
+                    for item, amount in giver.gives_packs.items():
+                        giver.profile[pack_field(item)] -= amount
+                        getter.profile[pack_field(item)] += amount
+                    if giver.gives_rain:
+                        giver.global_user.rain_minutes -= giver.gives_rain
+                        getter.global_user.rain_minutes += giver.gives_rain
+                        try:
+                            ch = bot.get_partial_messageable(config.RAIN_CHANNEL_ID)
+                            bot.loop.create_task(ch.send(f"{giver.user.id} traded {giver.gives_rain}m to {getter.user.id}"))
+                        except Exception:
+                            pass
+                    for currency_name, currency_info in CURRENCIES.items():
+                        currency_amount = getattr(giver, currency_attr(currency_name))
+                        if currency_amount:
+                            giver.profile[currency_info["field"]] -= currency_amount
+                            getter.profile[currency_info["field"]] += currency_amount
+                    for prism in giver.gives_prisms:
+                        temp_prisms[prism].user_id = getter.user.id
 
-            for user in [person1, person2]:
-                for item, amount in user.gives_cats.items():
-                    if user.profile[f"cat_{item}"] < amount:
-                        fail = f"You don't have enough {item} cats!"
-                for item, amount in user.gives_packs.items():
-                    if user.profile[f"pack_{item.lower()}"] < amount:
-                        fail = f"You don't have enough {item} packs!"
-                if user.global_user.rain_minutes < user.gives_rain:
-                    fail = "You don't have enough rain!"
-                if user.profile.scratchcards < user.gives_scratchcards:
-                    fail = "You don't have enough scratchcards!"
-                for currency_name, currency_info in CURRENCIES.items():
-                    if user.profile[currency_info["field"]] < getattr(user, currency_attr(currency_name)):
-                        fail = f"You don't have enough {currency_name}!"
-                for prism in user.gives_prisms:
-                    if prism not in temp_prisms:
-                        fail = f"Prism {prism} not found!"
-                    elif temp_prisms[prism].user_id != user.user.id:
-                        fail = f"You don't own prism {prism}!"
+                person1.profile.cats_traded += cat_count
+                person2.profile.cats_traded += cat_count
+                person1.profile.trades_completed += 1
+                person2.profile.trades_completed += 1
 
-            if fail:
-                await interaction.edit_original_response(content=fail, embed=None, view=None)
-                return
+                await person1.profile.save()
+                await person2.profile.save()
+                await person1.global_user.save()
+                await person2.global_user.save()
+                for prism in temp_prisms.values():
+                    await prism.save()
 
-            # exchange
-            cat_count = 0
-            for giver in [person1, person2]:
-                getter = person2 if giver == person1 else person1
-                for item, amount in giver.gives_cats.items():
-                    giver.profile[f"cat_{item}"] -= amount
-                    getter.profile[f"cat_{item}"] += amount
-                    cat_count += amount
-                for item, amount in giver.gives_packs.items():
-                    giver.profile[f"pack_{item.lower()}"] -= amount
-                    getter.profile[f"pack_{item.lower()}"] += amount
-                if giver.gives_rain:
-                    giver.global_user.rain_minutes -= giver.gives_rain
-                    getter.global_user.rain_minutes += giver.gives_rain
-                    try:
-                        ch = bot.get_partial_messageable(config.RAIN_CHANNEL_ID)
-                        bot.loop.create_task(ch.send(f"{giver.user.id} traded {giver.gives_rain}m to {getter.user.id}"))
-                    except Exception:
-                        pass
-                if giver.gives_scratchcards:
-                    giver.profile.scratchcards -= giver.gives_scratchcards
-                    getter.profile.scratchcards += giver.gives_scratchcards
-                for currency_name, currency_info in CURRENCIES.items():
-                    currency_amount = getattr(giver, currency_attr(currency_name))
-                    if currency_amount:
-                        giver.profile[currency_info["field"]] -= currency_amount
-                        getter.profile[currency_info["field"]] += currency_amount
-                for prism in giver.gives_prisms:
-                    temp_prisms[prism].user_id = getter.user.id
+            await interaction.response.edit_message(content="Trade finished!", embed=embed, view=None)
 
-            person1.profile.cats_traded += cat_count
-            person2.profile.cats_traded += cat_count
-            person1.profile.trades_completed += 1
-            person2.profile.trades_completed += 1
-
-            async def save_prisms() -> None:
-                if temp_prisms:
-                    await Prism.bulk_update(list(temp_prisms.values()), "user_id")
-
-            await asyncio.gather(
-                person1.profile.save(),
-                person2.profile.save(),
-                person1.global_user.save(),
-                person2.global_user.save(),
-                save_prisms(),
-            )
-
-            await interaction.edit_original_response(content="Trade finished!", view=None)
-
-            await achemb(message, "extrovert", "followup")
-            await achemb(message, "extrovert", "followup", other_user)
+            await achemb(interaction, "extrovert", "followup", person1.user)
+            await achemb(interaction, "extrovert", "followup", person2.user)
 
             if cat_count >= 1000:
-                await achemb(message, "capitalism", "followup")
-                await achemb(message, "capitalism", "followup", other_user)
+                await achemb(interaction, "capitalism", "followup", person1.user)
+                await achemb(interaction, "capitalism", "followup", person2.user)
 
             if person1.value + person2.value == 0:
-                await achemb(message, "absolutely_nothing", "followup")
-                await achemb(message, "absolutely_nothing", "followup", other_user)
+                await achemb(interaction, "absolutely_nothing", "followup", person1.user)
+                await achemb(interaction, "absolutely_nothing", "followup", person2.user)
 
             if person2.value - person1.value >= 100:
-                await achemb(message, "profit", "followup")
+                await achemb(interaction, "profit", "followup", person1.user)
             if person1.value - person2.value >= 100:
-                await achemb(message, "profit", "followup", other_user)
+                await achemb(interaction, "profit", "followup", person2.user)
 
             if person1.value > person2.value:
-                await achemb(message, "scammed", "followup")
+                await achemb(interaction, "scammed", "followup", person1.user)
             if person2.value > person1.value:
-                await achemb(message, "scammed", "followup", other_user)
+                await achemb(interaction, "scammed", "followup", person2.user)
 
             if person1.value == person2.value and (
                 person1.gives_cats != person2.gives_cats or person1.gives_packs != person2.gives_packs or person1.gives_rain != person2.gives_rain
             ):
-                await achemb(message, "perfectly_balanced", "followup")
-                await achemb(message, "perfectly_balanced", "followup", other_user)
+                await achemb(interaction, "perfectly_balanced", "followup", person1.user)
+                await achemb(interaction, "perfectly_balanced", "followup", person2.user)
 
-            await progress(message, person1.profile, "trade")
-            await progress(message, person2.profile, "trade")
+            await progress(interaction, person1.profile, "trade")
+            await progress(interaction, person2.profile, "trade")
+            return
+
+        await interaction.response.edit_message(embed=embed, view=view)
+
+        if active_user == person1 and active_user.accept and person2.user == bot.user:
+            await achemb(interaction, "desperate", "followup")
 
     async def gen_embed() -> tuple[discord.Embed, View | None]:
         if blackhole:
@@ -7513,7 +8147,7 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                         await active_user.profile.refresh_from_db()
 
                         current = active_user.gives_packs.get(packtype, 0)
-                        amount = await resolve_trade_delta(current, active_user.profile[f"pack_{packtype.lower()}"], amount, f"{packtype} packs", interaction2)
+                        amount = await resolve_trade_delta(current, active_user.profile[pack_field(packtype)], amount, f"{packtype} packs", interaction2)
                         if amount is None:
                             return
 
@@ -7523,22 +8157,6 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                             active_user.gives_packs[packtype] = amount + current
                             active_user.gives_packs = {k: active_user.gives_packs[k] for k in pack_names if k in active_user.gives_packs}
                         active_user.value += sum([i["totalvalue"] if i["name"] == packtype else 0 for i in data.pack_data]) * amount
-                    case "scratchcards":
-                        assert isinstance(item2, discord.ui.TextInput)
-                        amount = parse_trade_amount(item2.value)
-                        if amount is None:
-                            await interaction2.response.send_message("Amount must be an integer!", ephemeral=True)
-                            return
-
-                        await active_user.profile.refresh_from_db()
-
-                        current = active_user.gives_scratchcards
-                        amount = await resolve_trade_delta(current, active_user.profile.scratchcards, amount, "scratchcards", interaction2)
-                        if amount is None:
-                            return
-
-                        active_user.gives_scratchcards += amount
-                        active_user.value += amount * 1085
                     case "rain":
                         assert isinstance(item2, discord.ui.TextInput)
                         amount = parse_trade_amount(item2.value)
@@ -7554,6 +8172,7 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                             return
 
                         active_user.gives_rain += amount
+                        active_user.value += amount * 1000
                     case "cookies" | "fish coins" | "cat dollars":
                         assert isinstance(item2, discord.ui.TextInput)
                         amount = parse_trade_amount(item2.value)
@@ -7636,14 +8255,11 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                     modal.add_item(discord.ui.Label(text="Cat Type", component=discord.ui.Select(options=options, id=67)))
                     modal.add_item(discord.ui.Label(text="Amount", component=discord.ui.TextInput(placeholder="1", min_length=1, id=69)))
                 case "packs":
-                    if not active_user.profile.bp_history.strip().replace("0,0,0;", ""):
-                        await interaction.response.send_message("your profile needs to be older than 1 cattlepass season to trade packs.", ephemeral=True)
-                        return
                     modal = Modal(title="Offer packs...")
                     options = []
                     await active_user.profile.refresh_from_db()
                     for pack in pack_names:
-                        if (pa := active_user.profile[f"pack_{pack.lower()}"]) > 0:
+                        if (pa := active_user.profile[pack_field(pack)]) > 0:
                             value = sum([i["totalvalue"] if i["name"] == pack else 0 for i in data.pack_data])
                             options.append(
                                 discord.SelectOption(
@@ -7658,19 +8274,6 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                         return
                     modal.add_item(discord.ui.Label(text="Pack Type", component=discord.ui.Select(options=options, id=67)))
                     modal.add_item(discord.ui.Label(text="Amount", component=discord.ui.TextInput(placeholder="1", min_length=1, id=69)))
-                case "scratchcards":
-                    modal = Modal(title="Offer scratchcards...")
-                    await active_user.profile.refresh_from_db()
-                    if active_user.profile.scratchcards == 0:
-                        await interaction.response.send_message("You don't have any scratchcards to offer!", ephemeral=True)
-                        return
-
-                    modal.add_item(
-                        discord.ui.Label(
-                            text="Amount (1085 value each)",
-                            component=discord.ui.TextInput(placeholder=f"Max: {active_user.profile.scratchcards:,}", min_length=1, id=69),
-                        )
-                    )
                 case "rain":
                     modal = Modal(title="Offer rain...")
                     await active_user.global_user.refresh_from_db()
@@ -7686,8 +8289,7 @@ async def trade(message: discord.Interaction, other_user: discord.User):
                 case "cookies" | "fish coins" | "cat dollars":
                     modal = Modal(title=f"Offer {selection}...")
                     await active_user.profile.refresh_from_db()
-                    currency_field = CURRENCIES[selection]["field"]
-                    currency_balance = active_user.profile[currency_field]
+                    currency_balance = active_user.profile[CURRENCIES[selection]["field"]]
                     if currency_balance <= 0:
                         await interaction.response.send_message(f"You don't have any {selection} to offer!", ephemeral=True)
                         return
@@ -7718,7 +8320,7 @@ async def trade(message: discord.Interaction, other_user: discord.User):
             modal.on_submit = submitb
             await interaction.response.send_modal(modal)
 
-        view = View(timeout=VIEW_TIMEOUT)
+        view = View(timeout=3600 * 24)
 
         accept = Button(label="Accept", style=ButtonStyle.green)
         accept.callback = acceptb
@@ -7730,7 +8332,6 @@ async def trade(message: discord.Interaction, other_user: discord.User):
             discord.SelectOption(label="Cats", emoji=get_emoji("finecat"), value="cats"),
             discord.SelectOption(label="Packs", emoji=get_emoji("goldpack"), value="packs"),
             discord.SelectOption(label="Prisms", emoji=get_emoji("prism"), value="prisms"),
-            discord.SelectOption(label="Scratchcards", emoji="🍀", value="scratchcards"),
             discord.SelectOption(label="Rain", emoji="☔", value="rain"),
         ] + [
             discord.SelectOption(label=f"{currency_info['label']}s", emoji=currency_info["emoji"], value=currency_name)
@@ -7745,13 +8346,11 @@ async def trade(message: discord.Interaction, other_user: discord.User):
         view.add_item(select)
 
         coolembed = discord.Embed(color=Colors.brown, title="Trade")
-        rain_suffix = False
 
         # a single field for one person
         for tradeuser in [person1, person2]:
             icon = "✅" if tradeuser.accept else "⬜"
             offer_string = ""
-            local_rain_suffix = ""
 
             total = 0
             for cattype, amount in tradeuser.gives_cats.items():
@@ -7761,34 +8360,29 @@ async def trade(message: discord.Interaction, other_user: discord.User):
             for packtype, amount in tradeuser.gives_packs.items():
                 offer_string += f"{get_short_emoji(packtype.lower() + 'pack')} {packtype} {amount:,}\n"
 
-            for prism in tradeuser.gives_prisms:
-                offer_string += f"{get_short_emoji('prism')} {prism}\n"
+            if len(tradeuser.gives_prisms) < 20:
+                for prism in tradeuser.gives_prisms:
+                    offer_string += f"{get_short_emoji('prism')} {prism}\n"
+            else:
+                offer_string += f"{get_short_emoji('prism')} {len(tradeuser.gives_prisms)} Prisms\n"
 
-            if tradeuser.gives_scratchcards:
-                offer_string += f"🍀 {tradeuser.gives_scratchcards:,} scratchcards\n"
+            if tradeuser.gives_rain:
+                offer_string += f"☔ {tradeuser.gives_rain:,}m of Cat Rains\n"
 
             for currency_name, currency_info in CURRENCIES.items():
                 currency_amount = getattr(tradeuser, currency_attr(currency_name))
                 if currency_amount:
                     offer_string += f"{currency_info['emoji']} {currency_amount:,} {plural(currency_info['label'].lower(), currency_amount)}\n"
 
-            if tradeuser.gives_rain:
-                offer_string += f"☔ {tradeuser.gives_rain:,}m of Cat Rains\\*\n"
-                rain_suffix = True
-                local_rain_suffix = "\\*"
-
             if not offer_string:
                 offer_string = "Nothing offered!"
             else:
-                offer_string += f"*Total value: {round(tradeuser.value):,}{local_rain_suffix}\nTotal cats: {round(total):,}*"
+                offer_string += f"*Total value: {round(tradeuser.value):,}\nTotal cats: {round(total):,}*"
 
             personname = tradeuser.user.name.replace("_", "\\_")
             if len(offer_string) > 1024:
                 offer_string = re.sub(r"<:[^:]+:[^>]+> ", "", offer_string)
             coolembed.add_field(name=f"{icon} {personname}", inline=True, value=offer_string)
-
-        if rain_suffix:
-            coolembed.set_footer(text="*rains not included in value")
 
         return coolembed, view
 
@@ -7800,76 +8394,8 @@ async def trade(message: discord.Interaction, other_user: discord.User):
         await achemb(message, "introvert", "followup")
 
 
-@bot.tree.command(description="Get Cat Image, does not add a cat to your inventory")
-@discord.app_commands.rename(cat_type="type")
-@discord.app_commands.describe(cat_type="select a cat type ok")
-@discord.app_commands.autocomplete(cat_type=cat_command_autocomplete)
-async def cat(message: discord.Interaction, cat_type: str | None = None):
-    assert message.guild is not None
-
-    if cat_type and cat_type not in cattypes:
-        await message.response.send_message("bro what", ephemeral=True)
-        return
-
-    # check the user has the cat if required
-    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-    if cat_type and user[f"cat_{cat_type}"] <= 0:
-        await message.response.send_message("you dont have that cat", ephemeral=True)
-        return
-
-    image = f"assets/images/spawn/{cat_type.lower()}_cat.png" if cat_type else "assets/images/cat.png"
-    file = discord.File(image, filename=image)
-    await message.response.send_message(file=file)
-
-
-@bot.tree.command(description="Get Cursed Cat")
-async def cursed(message: discord.Interaction):
-    file = discord.File("assets/images/cursed.jpg", filename="cursed.jpg")
-    await message.response.send_message(file=file)
-
-
-@bot.tree.command(description="Get Your balance")
-async def bal(message: discord.Interaction):
-    file = discord.File("assets/images/money.png", filename="money.png")
-    embed = discord.Embed(title="cat coins", color=Colors.brown).set_image(url="attachment://money.png")
-    await message.response.send_message(file=file, embed=embed)
-
-
-@bot.tree.command(description="Brew some coffee to catch cats more efficiently")
-async def brew(message: discord.Interaction):
-    async def brew_coffee(interaction: discord.Interaction) -> None:
-        nonlocal view
-        assert message.guild is not None
-        if interaction.user != message.user:
-            await do_funny(interaction)
-            return
-
-        try:
-            user = await Profile.get(["coffees", "misc_quest"], guild_id=message.guild.id, user_id=message.user.id)
-            user.coffees += 1
-            await user.save()
-        except (AttributeError, LookupError):
-            await interaction.response.edit_message(content="...", view=None)
-            return
-
-        btn = view.children[0]
-        assert isinstance(btn, Button)
-        btn.label = f"{user.coffees:,}"
-        await interaction.response.edit_message(content="ugh fine", view=view)
-
-        if user.misc_quest.strip() == "coffee":
-            await progress(message, user, "coffee")
-
-    view = View(timeout=VIEW_TIMEOUT)
-    button = Button(emoji="☕", label="Retry", style=ButtonStyle.blurple)
-    button.callback = brew_coffee
-    view.add_item(button)
-    await message.response.send_message("HTTP 418: I'm a teapot. <https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/418>", view=view)
-    await achemb(message, "coffee", "followup")
-
-
 def get_current_week() -> int:
-    epoch_monday = datetime.datetime(1970, 1, 5, tzinfo=datetime.timezone.utc).date()
+    epoch_monday = datetime.datetime(1970, 1, 5, tzinfo=datetime.UTC).date()
     today = discord.utils.utcnow().date()
     return (today - epoch_monday).days // 7
 
@@ -7880,14 +8406,52 @@ def get_timestamp_of_next_week() -> int:
     if days_until_next_monday == 0:
         days_until_next_monday = 7
     next_monday_date = today + datetime.timedelta(days=days_until_next_monday)
-    next_monday_dt = datetime.datetime(next_monday_date.year, next_monday_date.month, next_monday_date.day, tzinfo=datetime.timezone.utc)
+    next_monday_dt = datetime.datetime(next_monday_date.year, next_monday_date.month, next_monday_date.day, tzinfo=datetime.UTC)
     return int(next_monday_dt.timestamp())
 
 
-@bot.tree.command(description="Deliver orders from your bakery to get Cat Eggs and Packs!")
+@bot.tree.command(description="Deliver orders, bake cookies and brew coffee!")
 async def bakery(message: discord.Interaction):
-    async def refresh(interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(view=await gen_bakery())
+    if impostor_check(message):
+        return await do_funny(message)
+
+    async def grind(interaction: discord.Interaction, field: str, quest: str, emoji: str) -> None:
+        assert message.guild is not None
+        if interaction.user != message.user:
+            await do_funny(interaction)
+            return
+
+        try:
+            profile = await Profile.get([field, "misc_quest"], guild_id=message.guild.id, user_id=message.user.id)
+            profile[field] += 1
+            await profile.save()
+        except (AttributeError, LookupError):
+            error_view = LayoutView(timeout=VIEW_TIMEOUT)
+            error_view.add_item(TextDisplay("..."))
+            await interaction.response.edit_message(view=error_view)
+            return
+
+        count = profile[field]
+        back_button = Button(label="Back", style=ButtonStyle.gray, emoji="⬅️", custom_id="refresh:bakery")
+        back_button.callback = as_button_callback(bakery.callback)
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(ActionRow(make_grind_button(field, quest, emoji, f"{count:,}"), back_button))
+        await interaction.response.edit_message(view=view)
+
+        if field == "cookies":
+            if count < 5:
+                await achemb(interaction, "cookieclicker", "followup")
+            if 5100 > count >= 5000:
+                await achemb(interaction, "cookiesclicked", "followup")
+        elif count < 5:
+            await achemb(interaction, "coffee", "followup")
+        if profile.misc_quest.strip() == quest:
+            await progress(interaction, profile, quest)
+
+    def make_grind_button(field: str, quest: str, emoji: str, label: str) -> Button:
+        button = Button(emoji=emoji, label=label, style=ButtonStyle.blurple)
+        button.callback = lambda interaction: grind(interaction, field, quest, emoji)
+        return button
 
     async def gen_bakery() -> LayoutView:
         assert message.guild is not None
@@ -7895,37 +8459,55 @@ async def bakery(message: discord.Interaction):
         user = await User.get_or_create(user_id=message.user.id)
         profile = await Profile.get_or_create(user_id=message.user.id, guild_id=message.guild.id)
         if user.queued_chef_pack:
-            profile.pack_chef += 1
-            user.queued_chef_pack = False
-            await user.save()
-            await profile.save()
-            log_stats("chef_pack_get")
-            try:
-                await message.channel.send(f"{message.user.mention} got +1 {get_emoji('chefpack')} Chef Pack from Bake.gg!")
-            except Exception:
-                pass
+            claimed_chef = False
+            async with transaction() as conn:
+                user = await User.get_or_create(conn, user_id=message.user.id)
+                profile = await Profile.get_or_create(conn, user_id=message.user.id, guild_id=message.guild.id)
+                if user.queued_chef_pack:
+                    profile.pack_chef += 1
+                    user.queued_chef_pack = False
+                    claimed_chef = True
+                await user.save()
+                await profile.save()
+            if claimed_chef:
+                log_stats("chef_pack_get")
+                try:
+                    await message.channel.send(f"{message.user.mention} got +1 {get_emoji('chefpack')} Chef Pack from Bake.gg!")
+                except Exception:
+                    pass
 
-        refresh_button = Button(label="Refresh", emoji="🔄")
-        refresh_button.callback = refresh
+        refresh_button = Button(label="Refresh", emoji="🔄", custom_id="refresh:bakery")
+        refresh_button.callback = as_button_callback(bakery.callback)
+        grind_row = ActionRow(
+            make_grind_button("cookies", "cookie", "🍪", f"{profile.cookies:,}"),
+            make_grind_button("coffees", "coffee", "☕", f"{profile.coffees:,}"),
+        )
 
         if user.last_bakegg_send == get_current_week():
             # order already delivered for this week
             view = LayoutView(timeout=VIEW_TIMEOUT)
+            view.add_item(await nav_row(profile, "🧩"))
+            view.add_item(minigame_row("🍪"))
             view.add_item(
                 Container(
                     "## ✅ Order Delivered!",
                     f"+1 {get_emoji('silverpack')} Silver pack, +1 {get_emoji('bakegg_egg')} Bake.gg Cat Egg",
                     f"Next order <t:{get_timestamp_of_next_week()}:R>",
                     "===",
-                    f"➡️ Opening any {get_emoji('bakegg_egg')} Cat Egg in Bake.gg will give you an **exclusive {get_emoji('chefpack')} Chef Pack** in Cat Bot, so head over to not miss out!",
+                    (
+                        f"➡️ Opening any {get_emoji('bakegg_egg')} Cat Egg in Bake.gg will give you an **exclusive {get_emoji('chefpack')} Chef Pack** "
+                        "in Cat Bot, so head over to not miss out!"
+                    ),
                     "-# 1 Chef Pack per user per week",
                     "===",
                     ActionRow(Button(label="Bake.gg", url="https://bake.gg/"), refresh_button),
                 )
             )
+            view.add_item(grind_row)
             return view
 
         async def deliver(interaction: discord.Interaction) -> None:
+            assert message.guild is not None
             if interaction.user != message.user:
                 await do_funny(interaction)
                 return
@@ -7953,14 +8535,23 @@ async def bakery(message: discord.Interaction):
                         logger.warning("Bake.gg reward failed: status=%s body=%s", response.status, await response.text())
                         raise ValueError
 
-                    profile.cookies -= 120
-                    profile.coffees -= 140
-                    profile.cat_Nice -= 2
-                    profile.pack_silver += 1
-                    await profile.save()
+                    async with transaction() as conn:
+                        u = await User.get_or_create(conn, user_id=message.user.id)
+                        p = await Profile.get_or_create(conn, guild_id=message.guild.id, user_id=message.user.id)
+                        if p.cookies < 120 or p.coffees < 140 or p.cat_Nice < 2:
+                            await interaction.response.send_message("Your order is not ready yet.", ephemeral=True)
+                            return
+                        if u.last_bakegg_send == get_current_week():
+                            await interaction.response.send_message("You've already delivered this order.", ephemeral=True)
+                            return
 
-                    user.last_bakegg_send = get_current_week()
-                    await user.save()
+                        p.cookies -= 120
+                        p.coffees -= 140
+                        p.cat_Nice -= 2
+                        p.pack_silver += 1
+                        u.last_bakegg_send = get_current_week()
+                        await u.save()
+                        await p.save()
 
                     log_stats("bakery_delivered")
 
@@ -7971,9 +8562,11 @@ async def bakery(message: discord.Interaction):
                 raise
 
             if success:
-                await achemb(message, "baker", "followup")
+                await achemb(interaction, "baker", "followup")
 
         view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(profile, "🧩"))
+        view.add_item(minigame_row("🍪"))
         order_complete = profile.cookies >= 120 and profile.coffees >= 140 and profile.cat_Nice >= 2
         button = Button(label="Deliver!", style=ButtonStyle.green, disabled=not order_complete)
         button.callback = deliver
@@ -7981,9 +8574,9 @@ async def bakery(message: discord.Interaction):
             "## 📝 Bakery Order",
             "In collaboration with [Bake.gg](https://bake.gg)",
             "__Order Details__",
-            f"""{get_emoji("bakegg_cookie")} {min(profile.cookies, 120)}/120 {"✅" if profile.cookies >= 120 else "(`/cookie`)"}
-{get_emoji("bakegg_coffee")} {min(profile.coffees, 140)}/140 {"✅" if profile.coffees >= 140 else "(`/brew`)"}
-{get_emoji("nicecat")} {min(profile.cat_Nice, 2)}/2 {"✅" if profile.cat_Nice >= 2 else ""}""",
+            f"""🍪 {min(profile.cookies, 120)}/120 {"✅" if profile.cookies >= 120 else ""}
+☕ {min(profile.coffees, 140)}/140 {"✅" if profile.coffees >= 140 else ""}
+{get_aura_emoji("Nice", profile.cat_auras)} {min(profile.cat_Nice, 2)}/2 {"✅" if profile.cat_Nice >= 2 else ""}""",
             "===",
             "__Order Reward__",
             f"""{get_emoji("bakegg_egg")} 1 Bake.gg Cat Egg\n{get_emoji("silverpack")} 1 Silver Pack""",
@@ -7992,132 +8585,118 @@ async def bakery(message: discord.Interaction):
             ActionRow(button, refresh_button),
         )
         view.add_item(embed)
+        view.add_item(grind_row)
         return view
 
-    await message.response.send_message(view=await gen_bakery())
+    await send_or_edit(message, view=await gen_bakery())
 
 
-@bot.tree.command(description="Gamble your life savings away in our totally-not-rigged catsino!")
-async def casino(message: discord.Interaction):
-    assert message.guild is not None
-    if (message.guild.id, message.user.id) in casino_lock:
-        await message.response.send_message(
-            "you get kicked out of the catsino because you are already there, and two of you playing at once would cause a glitch in the universe",
-            ephemeral=True,
+async def minigames(interaction: discord.Interaction):
+    assert interaction.guild is not None
+    if impostor_check(interaction):
+        return await do_funny(interaction)
+    profile = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(profile, "🧩"))
+    view.add_item(minigame_row(None))
+    await interaction.response.edit_message(view=view)
+
+
+async def premium(interaction: discord.Interaction):
+    assert interaction.guild is not None
+    if impostor_check(interaction):
+        return await do_funny(interaction)
+    profile = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(profile, "👑"))
+    view.add_item(
+        Container(
+            "## ☔ Cat Rains",
+            "Cat Rains make cats spawn super fast for a limited period of time.\nIt's fun and chaotic!",
+            "===",
+            """🌠 Purchase Cat Rains at least once to unlock supporter perks:
+- Bless with Doubled Cats
+- Decorative Custom Cat
+- Custom Profile Emoji, Image and Color
+- Exclusive Cat Stand Role""",
+            ActionRow(Button(emoji="🛒", label="Cat Bot Shop", url="https://catbot.shop/")),
+            accent_color=Colors.yellow,
         )
-        await achemb(message, "paradoxical_gambler", "followup")
-        return
-
-    profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-    # funny global gamble counter cus funny
-    total_sum = await _get_pool().fetchval("SELECT sum_gambles FROM profile_sums_mv;")
-    embed = discord.Embed(
-        title="🎲 The Catsino",
-        description=f"One spin costs 5 {get_emoji('finecat')} Fine cats\nSo far you gambled {profile.gambles} times.\nAll Cat Bot users gambled {total_sum:,} times.",
-        color=Colors.maroon,
     )
+    await interaction.response.edit_message(view=view)
 
-    async def spin(interaction: discord.Interaction) -> None:
-        nonlocal message
-        assert message.guild is not None
-        if interaction.user.id != message.user.id:
-            await do_funny(interaction)
-            return
-        if (message.guild.id, message.user.id) in casino_lock:
-            await interaction.response.send_message(
-                "you get kicked out of the catsino because you are already there, and two of you playing at once would cause a glitch in the universe",
-                ephemeral=True,
-            )
-            return
 
-        await profile.refresh_from_db()
-        if profile.cat_Fine < 5:
-            await interaction.response.send_message("you are too broke now", ephemeral=True)
-            await achemb(interaction, "broke", "followup")
-            return
+@bot.tree.command(description="play slots, roulette and blackcat!")
+@discord.app_commands.describe(
+    game="The casino game to play!",
+)
+async def casino(
+    message: discord.Interaction,
+    game: Literal["slots", "roulette", "blackcat"] | None = None,
+):
+    if game == "slots":
+        return await slots(message)
+    if game == "roulette":
+        return await roulette(message)
+    if game == "blackcat":
+        return await blackcat(message)
 
-        await interaction.response.defer()
-        amount = random.randint(1, 5)
-        casino_lock.add((message.guild.id, message.user.id))
-        profile.cat_Fine += amount - 5
-        profile.gambles += 1
-        await profile.save()
-
-        if profile.gambles >= 10:
-            await achemb(message, "gambling_one", "followup")
-        if profile.gambles >= 50:
-            await achemb(message, "gambling_two", "followup")
-
-        variants = [
-            f"{get_emoji('egirlcat')} 1 eGirl cat",
-            f"{get_emoji('egirlcat')} 3 eGirl cats",
-            f"{get_emoji('ultimatecat')} 2 Ultimate cats",
-            f"{get_emoji('corruptcat')} 7 Corrupt cats",
-            f"{get_emoji('divinecat')} 4 Divine cats",
-            f"{get_emoji('epiccat')} 10 Epic cats",
-            f"{get_emoji('professorcat')} 5 Professor cats",
-            f"{get_emoji('realcat')} 2 Real cats",
-            f"{get_emoji('legendarycat')} 5 Legendary cats",
-            f"{get_emoji('mythiccat')} 2 Mythic cats",
-            f"{get_emoji('8bitcat')} 7 8bit cats",
-        ]
-
-        random.shuffle(variants)
-
-        for i in variants:
-            embed = discord.Embed(title="🎲 The Catsino", description=f"**{i}**", color=Colors.maroon)
-            try:
-                await interaction.edit_original_response(embed=embed, view=None)
-            except Exception:
-                pass
-            await asyncio.sleep(1)
-
-        embed = discord.Embed(
-            title="🎲 The Catsino",
-            description=f"You won:\n**{get_emoji('finecat')} {amount} Fine {plural('cat', amount)}**",
+    if impostor_check(message):
+        return await do_funny(message)
+    assert message.guild is not None
+    profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(profile, "🧩"))
+    view.add_item(minigame_row("🎰"))
+    view.add_item(casino_row(profile, "💰"))
+    view.add_item(
+        Container(
+            "pick a game above to play!",
+            "===",
+            f"your balance is **{profile.casino_balance:,}** {plural('cat dollar', profile.casino_balance)}",
+            f"you earn **100 cat dollars** whenever you complete the vote quest: {get_command_mention('battlepass')}",
             color=Colors.maroon,
         )
-
-        button = Button(label="Spin", style=ButtonStyle.blurple)
-        button.callback = spin
-
-        myview = View(timeout=VIEW_TIMEOUT)
-        myview.add_item(button)
-
-        casino_lock.discard((message.guild.id, message.user.id))
-
-        await interaction.edit_original_response(embed=embed, view=myview)
-
-    button = Button(label="Spin", style=ButtonStyle.blurple)
-    button.callback = spin
-
-    myview = View(timeout=VIEW_TIMEOUT)
-    myview.add_item(button)
-
-    await message.response.send_message(embed=embed, view=myview)
+    )
+    await send_or_edit(message, view=view)
 
 
-@bot.tree.command(description="oh no")
 async def slots(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
     assert message.guild is not None
-    if (message.guild.id, message.user.id) in slots_lock:
-        await message.response.send_message(
-            "you get kicked from the slot machine because you are already there, and two of you playing at once would cause a glitch in the universe",
-            ephemeral=True,
-        )
-        await achemb(message, "paradoxical_gambler", "followup")
-        return
 
     debt_debounce = False
 
     profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-    totals = await _get_pool().fetchrow("SELECT sum_spins, sum_wins, sum_big_wins FROM profile_sums_mv;")
-    total_spins, total_wins, total_big_wins = totals["sum_spins"], totals["sum_wins"], totals["sum_big_wins"]
-    embed = discord.Embed(
-        title=":slot_machine: The Slot Machine",
-        description=f"__Your stats__\n{profile.slot_spins:,} spins\n{profile.slot_wins:,} wins\n{profile.slot_big_wins:,} big wins\n\n__Global stats__\n{total_spins:,} spins\n{total_wins:,} wins\n{total_big_wins:,} big wins",
-        color=Colors.maroon,
-    )
+
+    # this is the silly popup when you click the button
+    class SlotsModal(Modal):
+        def __init__(self) -> None:
+            super().__init__(
+                title="place a bet idfk",
+                timeout=VIEW_TIMEOUT,
+            )
+
+            self.betamount = TextInput(min_length=1, style=discord.TextStyle.short, required=True, placeholder=f"profile: {profile.casino_balance}")
+            self.add_item(discord.ui.Label(text="bet amount (in cat dollars)", component=self.betamount))
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            await profile.refresh_from_db()
+
+            try:
+                bet_amount = int(self.betamount.value)
+                if bet_amount <= 0:
+                    await interaction.response.send_message("bet amount must be greater than 0", ephemeral=True)
+                    return
+                if bet_amount > profile.casino_balance:
+                    await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {profile.casino_balance}", ephemeral=True)
+                    return
+            except ValueError:
+                await interaction.response.send_message("invalid bet amount", ephemeral=True)
+                return
+
+            await play(interaction, bet_amount)
 
     async def remove_debt(interaction: discord.Interaction) -> None:
         nonlocal message, debt_debounce
@@ -8135,34 +8714,32 @@ async def slots(message: discord.Interaction):
         await interaction.response.send_message("You have removed your debts! Life is wonderful!", ephemeral=True)
         await achemb(interaction, "debt", "followup")
 
-    async def spin(interaction: discord.Interaction) -> None:
+    async def play(interaction: discord.Interaction, bet_amount: int) -> None:
         nonlocal message, debt_debounce
         assert message.guild is not None
         if interaction.user.id != message.user.id:
             await do_funny(interaction)
             return
-        if (message.guild.id, message.user.id) in slots_lock:
+        if (message.guild.id, message.user.id) in casino_lock:
             await interaction.response.send_message(
-                "you get kicked from the slot machine because you are already there, and two of you playing at once would cause a glitch in the universe",
+                "you get kicked from the casino because you are already there, and two of you playing at once would cause a glitch in the universe",
                 ephemeral=True,
             )
+            await achemb(interaction, "paradoxical_gambler", "followup")
             return
         await profile.refresh_from_db()
-
         await interaction.response.defer()
-        slots_lock.add((message.guild.id, message.user.id))
+
+        profile.casino_balance -= bet_amount
         profile.slot_spins += 1
         await profile.save()
 
-        try:
-            await achemb(interaction, "slots", "followup")
-            await progress(message, profile, "slots2")
-        except Exception:
-            pass
+        casino_lock.add((message.guild.id, message.user.id))
+
+        await progress(interaction, profile, "slots2")
 
         variants = ["🍒", "🍋", "🍇", "🔔", "⭐", ":seven:"]
-        reel_durations = [random.randint(9, 12), random.randint(15, 22), random.randint(25, 28)]
-        random.shuffle(reel_durations)
+        reel_durations = [6, 10, 13]
 
         # the k number is much cycles it will go before stopping + 1
         col1 = random.choices(variants, k=reel_durations[0])
@@ -8187,39 +8764,71 @@ async def slots(message: discord.Interaction):
                     desc += f"➡️ {col1[current1 + offset]} {col2[current2 + offset]} {col3[current3 + offset]} ⬅️\n"
                 else:
                     desc += f"{blank_emoji} {col1[current1 + offset]} {col2[current2 + offset]} {col3[current3 + offset]} {blank_emoji}\n"
-            embed = discord.Embed(
-                title=":slot_machine: The Slot Machine",
-                description=desc,
-                color=Colors.maroon,
+            view = LayoutView(timeout=1)
+            view.add_item(
+                Container(
+                    "## woo its spinnin",
+                    f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)}",
+                    desc,
+                    color=Colors.maroon,
+                )
             )
             try:
-                await interaction.edit_original_response(embed=embed, view=None)
+                await interaction.edit_original_response(view=view)
             except Exception:
                 pass
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.3)
 
         await profile.refresh_from_db()
+        desc = f"your bet was {bet_amount:,} {plural('cat dollar', bet_amount)}\n" + desc
         big_win = False
-        if col1[current1] == col2[current2] == col3[current3]:
+        title = "womp womp"
+        finals = [col1[current1], col2[current2], col3[current3]]
+        if finals[0] == finals[1] == finals[2]:
             profile.slot_wins += 1
-            if col1[current1] == ":seven:":
-                desc = "**BIG WIN!**\n\n" + desc
+            if finals[0] == ":seven:":
+                title = "BIG WINNER!!!"
+                desc = f"*x60 = +{bet_amount * 60}*\n" + desc
                 profile.slot_big_wins += 1
                 big_win = True
-                await profile.save()
-                await achemb(interaction, "big_win_slots", "followup")
+                profile.casino_balance += bet_amount * 60
             else:
-                desc = "**You win!**\n\n" + desc
-                await profile.save()
+                title = "winner!!!"
+                desc = f"*x12 = +{bet_amount * 12}*\n" + desc
+                profile.casino_balance += bet_amount * 12
+            await profile.save()
             await achemb(interaction, "win_slots", "followup")
+        elif finals.count(finals[0]) == 2 or finals.count(finals[1]) == 2:
+            desc = "*x1*\n" + desc
+            title = "refunded..."
+            profile.casino_balance += bet_amount
+            await profile.save()
         else:
-            desc = "**You lose!**\n\n" + desc
+            await profile.save()
 
-        button = Button(label="Spin", style=ButtonStyle.blurple)
-        button.callback = spin
+        row = ActionRow()
 
-        myview = View(timeout=VIEW_TIMEOUT)
-        myview.add_item(button)
+        async def again_callback(interaction: discord.Interaction) -> None:
+            if interaction.user.id != message.user.id:
+                await do_funny(interaction)
+                return
+            await profile.refresh_from_db()
+            if bet_amount > profile.casino_balance:
+                await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {profile.casino_balance}", ephemeral=True)
+                return
+            await play(interaction, bet_amount)
+
+        b = Button(label="again", style=ButtonStyle.blurple)
+        b.callback = again_callback
+        row.add_item(b)
+        b2 = Button(label="change bet...", style=ButtonStyle.gray)
+        b2.callback = modal_select
+        row.add_item(b2)
+
+        myview = LayoutView(timeout=VIEW_TIMEOUT)
+        myview.add_item(await nav_row(profile, "🧩"))
+        myview.add_item(minigame_row("🎰"))
+        myview.add_item(casino_row(profile, "🎰"))
 
         if big_win:
             # check if user has debt in any cat type
@@ -8231,65 +8840,86 @@ async def slots(message: discord.Interaction):
             if has_debt:
                 debt_debounce = False
                 desc += "\n\n**You can remove your debt!**"
-                button = Button(label="Remove Debt", style=ButtonStyle.blurple)
+                button = Button(label="Remove Debt", style=ButtonStyle.green)
                 button.callback = remove_debt
-                myview.add_item(button)
+                row.add_item(button)
 
-        slots_lock.discard((message.guild.id, message.user.id))
+        casino_lock.discard((message.guild.id, message.user.id))
 
-        embed = discord.Embed(title=":slot_machine: The Slot Machine", description=desc, color=Colors.maroon)
+        result_title = f"## {title}"
+        embed = Container(result_title, desc, row, color=Colors.maroon)
+        myview.add_item(embed)
+        await interaction.edit_original_response(view=myview)
 
-        try:
-            await interaction.edit_original_response(embed=embed, view=myview)
-        except Exception:
-            await interaction.followup.send(embed=embed, view=myview)
+        await achemb(interaction, "gambling_one", "followup")
+        if profile.casino_balance == 0:
+            await achemb(interaction, "failed_gambler", "followup")
+        if profile.blackjacks + profile.slot_spins + profile.roulette_spins >= 50:
+            await achemb(interaction, "gambling_two", "followup")
+        if big_win:
+            await achemb(interaction, "big_win_slots", "followup")
 
-    button = Button(label="Spin", style=ButtonStyle.blurple)
-    button.callback = spin
+    async def modal_select(interaction: discord.Interaction) -> None:
+        if interaction.user != message.user:
+            await do_funny(interaction)
+            return
 
-    myview = View(timeout=VIEW_TIMEOUT)
-    myview.add_item(button)
+        await interaction.response.send_modal(SlotsModal())
 
-    await message.response.send_message(embed=embed, view=myview)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(profile, "🧩"))
+    view.add_item(minigame_row("🎰"))
+    view.add_item(casino_row(profile, "🎰"))
+    b = Button(label="spin", style=ButtonStyle.blurple)
+    b.callback = modal_select
+    embed = Container(
+        "## :slot_machine: the slot machine",
+        "each of 3 slots will have 1 of 6 random symbols\n- pair: x1 (refund)\n- win (all 3 the same): x12\n- big win (all 7s): x60",
+        ActionRow(b),
+        color=Colors.maroon,
+    )
+    view.add_item(embed)
+
+    await send_or_edit(message, view=view)
+
+    if profile.casino_balance == 0:
+        await achemb(message, "failed_gambler", "followup")
+    if profile.slot_big_wins > 0:
+        await achemb(message, "big_win_slots", "followup")
 
 
-@bot.tree.command(description="what")
 async def roulette(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
     assert message.guild is not None
     user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
 
     # this is the silly popup when you click the button
-    class RouletteModel(Modal):
+    class RouletteModal(Modal):
         def __init__(self) -> None:
             super().__init__(
                 title="place a bet idfk",
                 timeout=VIEW_TIMEOUT,
             )
 
-            self.bettype = TextInput(
-                min_length=1,
-                max_length=5,
-                label="choose a bet",
-                style=discord.TextStyle.short,
-                required=True,
-                placeholder="red / black / green / 0 / 1 / 2 / 3 / ... / 36",
-            )
-            self.add_item(self.bettype)
+            options = [
+                discord.SelectOption(label="Red", emoji="🔴", description="Chance: 18/37, Payout: x2"),
+                discord.SelectOption(label="Black", emoji="⚫", description="Chance: 18/37, Payout: x2"),
+                discord.SelectOption(label="Odd", emoji="1️⃣", description="Chance: 18/37, Payout: x2"),
+                discord.SelectOption(label="Even", emoji="2️⃣", description="Chance: 18/37, Payout: x2"),
+                discord.SelectOption(label="Green", emoji="🟢", description="Chance: 1/37, Payout: x36"),
+            ]
+            self.bettype = discord.ui.Select(min_values=1, max_values=1, required=True, options=options)
+            self.add_item(discord.ui.Label(text="choose a bet", component=self.bettype))
 
-            self.betamount = TextInput(
-                min_length=1,
-                label="bet amount (in cat dollars)",
-                style=discord.TextStyle.short,
-                required=True,
-                placeholder="69",
-            )
-            self.add_item(self.betamount)
+            self.betamount = TextInput(min_length=1, style=discord.TextStyle.short, required=True, placeholder=f"max: {user.casino_balance}")
+            self.add_item(discord.ui.Label(text="bet amount (in cat dollars)", component=self.betamount))
 
         async def on_submit(self, interaction: discord.Interaction) -> None:
             await user.refresh_from_db()
 
-            valids = ["red", "black", "green"] + [str(i) for i in range(37)]
-            if self.bettype.value.lower() not in valids:
+            valids = ["red", "black", "green", "even", "odd"]
+            if self.bettype.values[0].lower() not in valids:
                 await interaction.response.send_message("invalid bet", ephemeral=True)
                 return
 
@@ -8298,100 +8928,352 @@ async def roulette(message: discord.Interaction):
                 if bet_amount <= 0:
                     await interaction.response.send_message("bet amount must be greater than 0", ephemeral=True)
                     return
-                if bet_amount > max(user.roulette_balance, 100):
-                    await interaction.response.send_message(f"your max bet is {max(user.roulette_balance, 100)}", ephemeral=True)
+                if bet_amount > user.casino_balance:
+                    await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {user.casino_balance}", ephemeral=True)
                     return
             except ValueError:
                 await interaction.response.send_message("invalid bet amount", ephemeral=True)
                 return
 
             await interaction.response.defer()
+            await play(interaction, self.bettype.values[0].lower(), bet_amount)
 
-            colors = data.roulette_colors
-
-            emoji_map = {
-                "red": "🔴",
-                "black": "⚫",
-                "green": "🟢",
-            }
-
-            final_choice = random.randint(0, 36)
-            user.roulette_balance -= bet_amount
-            user.roulette_spins += 1
-            win = False
-            funny_win = False
-            if str(final_choice) == self.bettype.value or colors[final_choice] == self.bettype.value.lower():
-                if self.bettype.value in [str(i) for i in range(37)] or self.bettype.value.lower() == "green":
-                    user.roulette_balance += bet_amount * 36
-                    funny_win = True
-                else:
-                    user.roulette_balance += bet_amount * 2
-                user.roulette_wins += 1
-                win = True
-            user.roulette_balance = round(user.roulette_balance)
-            await user.save()
-
-            for wait_time in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.2, 1.5]:
-                choice = random.randint(0, 36)
-                color = colors[choice]
-                embed = discord.Embed(
-                    color=Colors.maroon,
-                    title="woo its spinnin",
-                    description=f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)} on {self.bettype.value.capitalize()}\n\n{emoji_map[color]} **{choice}**",
-                )
-                await interaction.edit_original_response(embed=embed, view=None)
-                await asyncio.sleep(wait_time)
-
-            color = colors[final_choice]
-
-            broke_suffix = ""
-            if user.roulette_balance <= 0:
-                broke_suffix = "\ndebt is allowed - you can still gamble up to **100** cat dollars"
-
-            embed = discord.Embed(
-                color=Colors.maroon,
-                title="winner!!!" if win else "womp womp",
-                description=f"your bet was {bet_amount:,} {plural('cat dollar', bet_amount)} on {self.bettype.value.capitalize()}\n\n{emoji_map[color]} **{final_choice}**\n\nyour new balance is **{user.roulette_balance:,}** {plural('cat dollar', user.roulette_balance)}{broke_suffix}",
+    async def play(interaction: discord.Interaction, bet_type: str, bet_amount: int) -> None:
+        assert message.guild is not None
+        if (message.guild.id, message.user.id) in casino_lock:
+            await interaction.followup.send(
+                "you get kicked from the casino because you are already there, and two of you playing at once would cause a glitch in the universe",
+                ephemeral=True,
             )
-            view = View(timeout=VIEW_TIMEOUT)
-            b = Button(label="spin", style=ButtonStyle.blurple)
-            b.callback = modal_select
-            view.add_item(b)
-            await interaction.edit_original_response(embed=embed, view=view)
+            await achemb(interaction, "paradoxical_gambler", "followup")
+            return
 
-            if win:
-                await progress(message, user, "roulette")
-                await achemb(interaction, "roulette_winner", "followup")
-            if funny_win:
-                await achemb(interaction, "roulette_prodigy", "followup")
-            if user.roulette_balance < 0:
-                await achemb(interaction, "failed_gambler", "followup")
+        casino_lock.add((message.guild.id, message.user.id))
+
+        colors = data.roulette_colors
+
+        emoji_map = {
+            "red": "🔴",
+            "black": "⚫",
+            "green": "🟢",
+        }
+
+        await user.refresh_from_db()
+        final_choice = random.randint(0, 36)
+        user.casino_balance -= bet_amount
+        user.roulette_spins += 1
+        win = False
+        funny_win = False
+        odd_even_win = False
+        desc = f"your bet was {bet_amount:,} {plural('cat dollar', bet_amount)} on {bet_type.capitalize()}"
+        if final_choice != 0:
+            odd_even_win = (bet_type == "even" and final_choice % 2 == 0) or (bet_type == "odd" and final_choice % 2 == 1)
+        if odd_even_win or colors[final_choice] == bet_type:
+            if bet_type == "green":
+                user.casino_balance += bet_amount * 36
+                desc = f"*x36 = +{bet_amount * 36}*\n" + desc
+                funny_win = True
+            else:
+                user.casino_balance += bet_amount * 2
+                desc = f"*x2 = +{bet_amount * 2}*\n" + desc
+            user.roulette_wins += 1
+            win = True
+        user.casino_balance = round(user.casino_balance)
+        await user.save()
+
+        for wait_time in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
+            choice = random.randint(0, 36)
+            color = colors[choice]
+            view = LayoutView(timeout=1)
+            view.add_item(
+                Container(
+                    "## woo its spinnin",
+                    f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)} on {bet_type.capitalize()}",
+                    f"{emoji_map[color]} **{choice}**",
+                    color=Colors.maroon,
+                )
+            )
+            await interaction.edit_original_response(view=view)
+            await asyncio.sleep(wait_time)
+
+        color = colors[final_choice]
+
+        async def again_callback(interaction: discord.Interaction) -> None:
+            if interaction.user != message.user:
+                await do_funny(interaction)
+                return
+            await user.refresh_from_db()
+            if bet_amount > user.casino_balance:
+                await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {user.casino_balance}", ephemeral=True)
+                return
+            await interaction.response.defer()
+            await play(interaction, bet_type, bet_amount)
+
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(user, "🧩"))
+        view.add_item(minigame_row("🎰"))
+        view.add_item(casino_row(user, "🎡"))
+        b = Button(label="again", style=ButtonStyle.blurple)
+        b.callback = again_callback
+        b2 = Button(label="change bet...", style=ButtonStyle.gray)
+        b2.callback = modal_select
+        embed = Container(
+            "## winner!!!" if win else "## womp womp",
+            desc,
+            f"{emoji_map[color]} **{final_choice}**",
+            ActionRow(b, b2),
+            color=Colors.maroon,
+        )
+        view.add_item(embed)
+        await interaction.edit_original_response(view=view)
+
+        casino_lock.discard((message.guild.id, message.user.id))
+
+        await achemb(interaction, "gambling_one", "followup")
+        if win:
+            await progress(interaction, user, "roulette")
+            await achemb(interaction, "roulette_winner", "followup")
+        if funny_win:
+            await achemb(interaction, "roulette_prodigy", "followup")
+        if user.casino_balance == 0:
+            await achemb(interaction, "failed_gambler", "followup")
+        if user.blackjacks + user.slot_spins + user.roulette_spins >= 50:
+            await achemb(interaction, "gambling_two", "followup")
 
     async def modal_select(interaction: discord.Interaction) -> None:
         if interaction.user != message.user:
             await do_funny(interaction)
             return
 
-        await interaction.response.send_modal(RouletteModel())
+        await interaction.response.send_modal(RouletteModal())
 
-    broke_suffix = ""
-    if user.roulette_balance <= 0:
-        broke_suffix = "\n\ndebt is allowed - you can still gamble up to **100** cat dollars"
-
-    embed = discord.Embed(
-        color=Colors.maroon,
-        title="hecking roulette table",
-        description=f"your balance is **{user.roulette_balance:,}** {plural('cat dollar', user.roulette_balance)}{broke_suffix}",
-    )
-
-    view = View(timeout=VIEW_TIMEOUT)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(user, "🧩"))
+    view.add_item(minigame_row("🎰"))
+    view.add_item(casino_row(user, "🎡"))
     b = Button(label="spin", style=ButtonStyle.blurple)
     b.callback = modal_select
-    view.add_item(b)
+    embed = Container(
+        "## 🎡 roulette table",
+        "pick a color or odd/even to bet on!",
+        ActionRow(b),
+        color=Colors.maroon,
+    )
+    view.add_item(embed)
 
-    await message.response.send_message(embed=embed, view=view)
+    await send_or_edit(message, view=view)
 
-    if user.roulette_balance < 0:
+    if user.casino_balance == 0:
+        await achemb(message, "failed_gambler", "followup")
+
+
+async def blackcat(message: discord.Interaction):
+    if impostor_check(message):
+        return await do_funny(message)
+    assert message.guild is not None
+    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+
+    class BlackcatModal(Modal):
+        def __init__(self) -> None:
+            super().__init__(
+                title="place a bet idfk",
+                timeout=VIEW_TIMEOUT,
+            )
+
+            self.betamount = TextInput(min_length=1, style=discord.TextStyle.short, required=True, placeholder=f"max: {user.casino_balance}")
+            self.add_item(discord.ui.Label(text="bet amount (in cat dollars)", component=self.betamount))
+
+        async def on_submit(self, interaction: discord.Interaction) -> None:
+            await user.refresh_from_db()
+
+            try:
+                bet_amount = int(self.betamount.value)
+                if bet_amount <= 0:
+                    await interaction.response.send_message("bet amount must be greater than 0", ephemeral=True)
+                    return
+                if bet_amount > user.casino_balance:
+                    await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {user.casino_balance}", ephemeral=True)
+                    return
+            except ValueError:
+                await interaction.response.send_message("invalid bet amount", ephemeral=True)
+                return
+
+            await play(interaction, bet_amount)
+
+    async def play(interaction: discord.Interaction, bet_amount: int) -> None:
+        await user.refresh_from_db()
+        user.casino_balance -= bet_amount
+        await user.save()
+
+        score = 0
+        stand_debounce = False
+
+        async def hit_callback(interaction: discord.Interaction) -> None:
+            nonlocal score
+            if interaction.user != message.user:
+                await do_funny(interaction)
+                return
+            score += random.randint(1, 10)
+
+            if score > 21:
+                await finish(interaction, busted=True)
+            else:
+                await show_game(interaction)
+
+        async def stand_callback(interaction: discord.Interaction) -> None:
+            nonlocal stand_debounce
+            if stand_debounce:
+                return
+            if interaction.user != message.user:
+                await do_funny(interaction)
+                return
+            stand_debounce = True
+            await finish(interaction, busted=False)
+
+        async def show_game(interaction: discord.Interaction) -> None:
+            view = LayoutView(timeout=VIEW_TIMEOUT)
+            b = Button(label="increase (1-10)", style=ButtonStyle.green)
+            b.callback = hit_callback
+            b2 = Button(label="finish", style=ButtonStyle.blurple)
+            b2.callback = stand_callback
+            embed = Container(
+                f"## {score}",
+                f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)}",
+                "*get as much as possible without going over 21*",
+                ActionRow(b, b2),
+                color=Colors.maroon,
+            )
+            view.add_item(embed)
+            await interaction.response.edit_message(view=view)
+
+        async def finish(interaction: discord.Interaction, busted: bool = False) -> None:
+            nonlocal score
+            assert bot.user is not None
+
+            dealer_score = 0
+
+            if busted:
+                await interaction.response.defer()
+            else:
+                view = LayoutView(timeout=VIEW_TIMEOUT)
+                embed = Container(
+                    "## cat bot is playing...",
+                    f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)}",
+                    f"you: **{score}**",
+                    f"{bot.user.name}: **0**",
+                    color=Colors.maroon,
+                )
+                view.add_item(embed)
+                await interaction.response.edit_message(view=view)
+
+                while dealer_score < 17:
+                    await asyncio.sleep(0.5)
+                    dealer_score += random.randint(1, 10)
+                    view.remove_item(embed)
+                    embed = Container(
+                        "## cat bot is playing...",
+                        f"your bet is {bet_amount:,} {plural('cat dollar', bet_amount)}",
+                        f"you: **{score}**",
+                        f"{bot.user.name}: **{dealer_score}**",
+                        color=Colors.maroon,
+                    )
+                    view.add_item(embed)
+                    await interaction.edit_original_response(view=view)
+                await asyncio.sleep(1)
+
+            await user.refresh_from_db()
+            win = not busted and (dealer_score > 21 or score > dealer_score)
+            tie = not busted and score == dealer_score
+            user.blackjacks += 1
+            desc = f"your bet was {bet_amount:,} {plural('cat dollar', bet_amount)}"
+            if win:
+                user.casino_balance += bet_amount * 2 if score != 21 else int(bet_amount * 2.5)
+                user.blackjack_wins += 1
+                title = "winner!!!" if score != 21 else "big winner!!!!"
+                if score == 21:
+                    desc = f"*x2.5 = +{int(bet_amount * 2.5)}*\n" + desc
+                else:
+                    desc = f"*x2 = +{bet_amount * 2}*\n" + desc
+            elif tie:
+                user.casino_balance += bet_amount
+                title = "refunded..."
+            elif busted:
+                title = "busted lmao"
+            else:
+                title = "womp womp"
+            await user.save()
+
+            async def again_callback(interaction: discord.Interaction) -> None:
+                if interaction.user != message.user:
+                    await do_funny(interaction)
+                    return
+                await user.refresh_from_db()
+                if bet_amount > user.casino_balance:
+                    await interaction.response.send_message(f"you dont have enough cat dollars! current balance: {user.casino_balance}", ephemeral=True)
+                    return
+                await play(interaction, bet_amount)
+
+            view = LayoutView(timeout=VIEW_TIMEOUT)
+            view.add_item(await nav_row(user, "🧩"))
+            view.add_item(minigame_row("🎰"))
+            view.add_item(casino_row(user, "🃏"))
+            b = Button(label="again", style=ButtonStyle.blurple)
+            b.callback = again_callback
+            b2 = Button(label="change bet...", style=ButtonStyle.gray)
+            b2.callback = modal_select
+            embed = Container(
+                f"## {title}",
+                desc,
+                f"you: **{score}**" + (f", {bot.user.name}: **{dealer_score}**" if not busted else ""),
+                ActionRow(b, b2),
+                color=Colors.maroon,
+            )
+            view.add_item(embed)
+            await interaction.edit_original_response(view=view)
+
+            await achemb(interaction, "gambling_one", "followup")
+            if win:
+                await achemb(interaction, "blackjacker", "followup")
+                await progress(interaction, user, "blackcat")
+            if score == 21:
+                await achemb(interaction, "twenty_one", "followup")
+            if win and score == 0:
+                await achemb(interaction, "all_or_nothing", "followup")
+            if user.casino_balance == 0:
+                await achemb(interaction, "failed_gambler", "followup")
+            if user.blackjacks + user.slot_spins + user.roulette_spins >= 50:
+                await achemb(interaction, "gambling_two", "followup")
+
+        await show_game(interaction)
+
+    async def modal_select(interaction: discord.Interaction) -> None:
+        if interaction.user != message.user:
+            await do_funny(interaction)
+            return
+
+        await interaction.response.send_modal(BlackcatModal())
+
+    view = LayoutView(timeout=VIEW_TIMEOUT)
+    view.add_item(await nav_row(user, "🧩"))
+    view.add_item(minigame_row("🎰"))
+    view.add_item(casino_row(user, "🃏"))
+    b = Button(label="play", style=ButtonStyle.blurple)
+    b.callback = modal_select
+    view.add_item(
+        Container(
+            "## 🃏 blackcat",
+            """add random numbers to get as much as possible without going over 21. i will then do the same, and you win if you get more!
+- tie: x1 (refund)
+- win: x2
+- big win (win with 21): x2.5""",
+            ActionRow(b),
+            color=Colors.maroon,
+        )
+    )
+
+    await send_or_edit(message, view=view)
+
+    if user.casino_balance == 0:
         await achemb(message, "failed_gambler", "followup")
 
 
@@ -8431,7 +9313,7 @@ async def chaos(message: discord.Interaction):
 
         profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=interaction.user.id)
         if profile.misc_quest.strip() == "chaos":
-            await progress(message, profile, "chaos")
+            await progress(interaction, profile, "chaos")
 
     await click(message, True)
 
@@ -8490,7 +9372,7 @@ async def roll(message: discord.Interaction, sides: int | None = None):
             await interaction.response.edit_message(content=text, view=view)
 
         if sides == 6 and roll == 6:
-            await progress(message, user, "roll")
+            await progress(interaction, user, "roll")
 
     button.callback = roll_and_respond
     await roll_and_respond(message, is_first=True)
@@ -8520,58 +9402,11 @@ async def eightball(message: discord.Interaction, question: str):
     await achemb(message, "balling", "followup")
 
 
-@bot.tree.command(description="The best Artificial Catelligence on the Planet")
-@discord.app_commands.describe(query="Your query to CatGPT")
-async def catgpt(message: discord.Interaction, query: str):
-    await message.response.defer(thinking=True)
-
-    # initial random noise
-    a = [random.gauss(0, 1.0) for _ in range(128)]
-    b = math.fsum(a)
-    for _ in range(11):
-        b = math.tanh(b) + math.atan(math.sin(b))
-    c = [[(i * j + b) % 1.0 for j in range(6)] for i in range(6)]
-    d = sum(c[i][i] for i in range(6))
-
-    # sentiment analysis
-    e = 0.0
-    for n in range(1, 73):
-        e += math.sin(n * b) / (n * n) + ord(query[n % len(query)])
-    f = math.sin(d) ** 2 + math.cos(d) ** 2 - 1
-    e = int(e)
-    g = ((e & ~e) - (e & ~e)) + f
-
-    # main loop
-    h = 0xC0FFEE
-    for _ in range(13):
-        h = (((h << 5) ^ (h >> 3)) + 0x5A5A5A5A) & 0xFFFFFFFF
-        h ^= (h >> 11) & 0xDEADBEEF
-        await asyncio.sleep(0.5)  # make sure the beef is dead
-
-    # convert the values back to text
-    i = ((h ^ h) | (h & 0)) >> 4
-    j = (i << 17) ^ ((i + 1) - 1)
-    k = (j | (j << 3) | (j >> 2)) & 0xFF
-    L = ((k << 5) ^ (k >> 2)) & 0xFF
-    p = int(math.pi**4 + g) ^ k
-    q = int(math.e + abs(g)) | (L << 1)
-    r = int(math.factorial(5) - int(math.pi + math.cos(g))) ^ (k | L)
-    s = [
-        ((p + q) | k) ^ L,
-        (p | (k << 4)) & (~L & 0xFF),
-        (r ^ (k & 0xF0)) | (L >> 3),
-    ]
-    t = sum(random.randint(0, 9) for _ in range(32)) & 0
-    u = ((t << 9) ^ (t >> 1)) & 0
-    result = "".join(chr(((x ^ t) & 0x7F) | u) for x in s)
-
-    await message.followup.send(f"{result}\n-# ℹ️ CatGPT can't make mistakes.")
-    await achemb(message, "catgpt", "followup")
-
-
 @bot.tree.command(description="the most engaging boring game")
 async def pig(message: discord.Interaction):
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     score = 0
     profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
 
@@ -8591,23 +9426,24 @@ async def pig(message: discord.Interaction):
             # gg
             last_score = score
             score = 0
-            view = View(timeout=VIEW_TIMEOUT)
+            view = LayoutView(timeout=VIEW_TIMEOUT)
+            view.add_item(await nav_row(profile, "🧩"))
+            view.add_item(minigame_row("🎲"))
+            view.add_item(TextDisplay(f"*Oops!* You rolled a **1** and lost your {last_score} score...\nFinal score: 0\nBetter luck next time!"))
             button = Button(label="Play Again", emoji="🎲", style=ButtonStyle.blurple)
             button.callback = roll
-            view.add_item(button)
-            await interaction.response.edit_message(
-                content=f"*Oops!* You rolled a **1** and lost your {last_score} score...\nFinal score: 0\nBetter luck next time!", view=view
-            )
+            view.add_item(ActionRow(button))
+            await interaction.response.edit_message(view=view)
         else:
             score += roll_result
-            view = View(timeout=VIEW_TIMEOUT)
+            view = LayoutView(timeout=VIEW_TIMEOUT)
+            view.add_item(TextDisplay(f"🎲 +{roll_result}\nCurrent score: {score:,}"))
             button = Button(label="Roll", emoji="🎲", style=ButtonStyle.blurple)
             button.callback = roll
             button2 = Button(label="Save & Finish")
             button2.callback = finish
-            view.add_item(button)
-            view.add_item(button2)
-            await interaction.response.edit_message(content=f"🎲 +{roll_result}\nCurrent score: {score:,}", view=view)
+            view.add_item(ActionRow(button, button2))
+            await interaction.response.edit_message(view=view)
 
     async def finish(interaction: discord.Interaction):
         nonlocal score
@@ -8622,26 +9458,38 @@ async def pig(message: discord.Interaction):
 
         last_score = score
         score = 0
-        view = View(timeout=VIEW_TIMEOUT)
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        view.add_item(await nav_row(profile, "🧩"))
+        view.add_item(minigame_row("🎲"))
+        view.add_item(TextDisplay(f"*Congrats!*\nYou finished with {last_score} score!"))
         button = Button(label="Play Again", emoji="🎲", style=ButtonStyle.blurple)
         button.callback = roll
-        view.add_item(button)
-        await interaction.response.edit_message(content=f"*Congrats!*\nYou finished with {last_score} score!", view=view)
+        view.add_item(ActionRow(button))
+        await interaction.response.edit_message(view=view)
 
+        if last_score >= 40:
+            await progress(interaction, profile, "pig")
         if last_score >= 50:
-            await progress(message, profile, "pig")
             await achemb(interaction, "pig50", "followup")
         if last_score >= 100:
             await achemb(interaction, "pig100", "followup")
 
-    view = View(timeout=VIEW_TIMEOUT)
+    view = LayoutView(timeout=VIEW_TIMEOUT)
     button = Button(label="Play!", emoji="🎲", style=ButtonStyle.blurple)
     button.callback = roll
-    view.add_item(button)
-    await message.response.send_message(
-        f"🎲 Pig is a simple dice game. You repeatedly roll a die. The number it lands on gets added to your score, then you can either roll the die again, or finish and save your current score. However, if you roll a 1, you lose and your score gets voided.\n\nYour current best score is **{profile.best_pig_score:,}**.",
-        view=view,
+    view.add_item(await nav_row(profile, "🧩"))
+    view.add_item(minigame_row("🎲"))
+    view.add_item(
+        Container(
+            f"""🎲 Pig is a simple dice game.
+You repeatedly roll a die. The number it lands on gets added to your score, then you can either roll the die again, or finish and save your current score.
+*However*, if you roll a 1, you lose and your score gets voided.
+
+Your current best score is **{profile.best_pig_score:,}**.""",
+            ActionRow(button),
+        )
     )
+    await send_or_edit(message, view=view)
 
 
 @bot.tree.command(description="get a reminder in the future (+- 1 minute)")
@@ -8689,21 +9537,6 @@ async def remind(
     await achemb(message, "reminder", "followup")  # the ai autocomplete thing suggested this and its actually a cool ach
 
 
-@bot.tree.command(name="random", description="Get a random cat")
-async def random_cat(message: discord.Interaction):
-    try:
-        async with (
-            aiohttp.ClientSession() as session,
-            session.get("https://api.thecatapi.com/v1/images/search", headers={"User-Agent": "CatBot/1.0 https://github.com/milenakos/cat-bot"}) as response,
-        ):
-            data = await response.json()
-            await message.response.send_message(data[0]["url"])
-    except Exception:
-        await message.response.send_message("no cats :(")
-
-    await achemb(message, "randomizer", "followup")
-
-
 if config.WORDNIK_API_KEY:
 
     @bot.tree.command(description="define a word")
@@ -8738,56 +9571,27 @@ if config.WORDNIK_API_KEY:
             await message.response.send_message("no definition found", ephemeral=True)
 
 
-@bot.tree.command(name="fact", description="get a random cat fact")
-async def cat_fact(message: discord.Interaction):
-    assert message.guild is not None
-    assert isinstance(message.channel, GuildMessageable)
-    facts = [
-        "you love cats",
-        f"cat bot is in {f'{server_count:,}' if server_count else '...'} servers",
-        "cat",
-        "cats are the best",
-    ]
-
-    # give a fact from the list or the file
-    if random.randint(0, 10) == 0:
-        await message.response.send_message(random.choice(facts))
-    else:
-        await message.response.send_message(random.choice(cat_facts_list))
-
-    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
-    user.facts += 1
-    await user.save()
-    if user.facts >= 10:
-        await achemb(message, "fact_enjoyer", "followup")
-
-    try:
-        channel = await Channel.get_or_none(channel_id=message.channel.id)
-        if channel and channel.cattype == "Professor":
-            await achemb(message, "nerd_battle", "followup")
-    except Exception:
-        pass
-
-
 BOUNTY_SLOTS = ("one", "two", "three")
+
+
+def catnip_rarity_emojis() -> list[str]:
+    return [get_emoji(name.lower()) for name in data.catnip_rarities]
 
 
 def _bounty_title(bid: int, total: int, btype: str) -> str:
     if bid == 0:
         return f"Catch {total} {plural('cat', total)}"
-    elif bid == 1:
+    if bid == 1:
         return f"Catch {total} {btype} {plural('cat', total)}"
-    else:
-        return f"Catch {total} {btype} or rarer {plural('cat', total)}"
+    return f"Catch {total} {btype} or rarer {plural('cat', total)}"
 
 
 def _bounty_matches(bid: int, btype: str, cattype: str) -> bool:
     if bid == 0:
         return True
-    elif bid == 1:
+    if bid == 1:
         return cattype == btype
-    else:
-        return cattypes.index(cattype) >= cattypes.index(btype)
+    return cattypes.index(cattype) >= cattypes.index(btype)
 
 
 def _bounties_are_complete(user: Profile) -> bool:
@@ -8806,6 +9610,7 @@ async def bounty(message: discord.Message, user: Profile, cattype: str) -> None:
     if user.hibernation or user.catnip_active < time.time():
         return
 
+    raining = await is_rain_active(message.channel.id)
     newly_completed_titles = []
     completed_count = 0
 
@@ -8836,25 +9641,38 @@ async def bounty(message: discord.Message, user: Profile, cattype: str) -> None:
             if _bounty_matches(bid, btype, cattype):
                 user.bounty_progress_bonus = min(b_progress + 1, b_total)
             if user.bounty_progress_bonus >= b_total:
-                description = "Bonus Bounty Complete!\nGo to `/catnip` to reroll a perk!"
-                embed = discord.Embed(title=f"✅ {bonus_title}", color=Colors.green, description=description).set_author(
-                    name="Mafia Level " + str(user.catnip_level)
+                view = LayoutView(timeout=1)
+                view.add_item(TextDisplay(f"<@{user.user_id}>"))
+                embed = Container(
+                    f"{get_emoji('catnip')} Mafia Level {user.catnip_level}",
+                    f"## ✅ {bonus_title}",
+                    f"Reroll Bounty Complete!\nGo to {get_command_mention('catnip')} to reroll a perk!",
+                    accent_color=Colors.green,
                 )
-                await message.channel.send(f"<@{user.user_id}>", embed=embed)
+                view.add_item(embed)
+                if not (raining and await try_dm(user.user_id, view=view)):
+                    await message.channel.send(view=view)
                 user.reroll = False
                 user.reroll_level = 0
             await user.save()
 
     for title in newly_completed_titles:
         log_stats("bounty_complete", {"title": title})
-        level = user.catnip_level
         colored = _bounty_progress_segments(user)
-        progress_line = f"\n{level} " + get_emoji("staring_square") * colored + "⬛" * (10 - colored) + f" {level + 1}"
+        progress_line = get_emoji("staring_square") * colored + "⬛" * (10 - colored)
         if completed_count == user.bounties:
-            description = f"{progress_line}\nAll Bounties Complete!\nGo to `/catnip` to pay up and pick a perk!"
+            description = f"{progress_line}\nAll Bounties Complete!\nGo to {get_command_mention('catnip')} to pay up and pick a perk!"
         else:
             description = f"{progress_line}\n{completed_count}/{user.bounties} Bounties Complete"
-        embed = discord.Embed(title=f"✅ {title}", color=Colors.green, description=description).set_author(name="Mafia Level " + str(level))
+        view = LayoutView(timeout=1)
+        view.add_item(TextDisplay(f"<@{user.user_id}>"))
+        embed = Container(
+            f"{get_emoji('catnip')} Mafia Level {user.catnip_level}",
+            f"## ✅ {title}",
+            description,
+            accent_color=Colors.green,
+        )
+        view.add_item(embed)
         user.bounties_complete += 1
         if user.bounties_complete >= 5:
             await achemb(message, "bounty_novice", "reply")
@@ -8862,7 +9680,8 @@ async def bounty(message: discord.Message, user: Profile, cattype: str) -> None:
             await achemb(message, "bounty_hunter", "reply")
         if user.bounties_complete >= 100:
             await achemb(message, "bounty_lord", "reply")
-        await message.channel.send(f"<@{user.user_id}>", embed=embed)
+        if not (raining and await try_dm(user.user_id, view=view)):
+            await message.channel.send(view=view)
         await user.save()
 
 
@@ -8916,93 +9735,77 @@ async def set_bounties(level: int, user: Profile) -> None:
 
 async def get_bounties(level: int) -> list[dict]:
     level_data = catnip_list["levels"][level + 1]
-    bounties = []
+    bounties: list[dict] = []
     num_bounties = level_data["bounty_amount"]
     avg_cats_needed = level_data["bounty_difficulty"]
     num_max = level_data["max_amount"]
+    used_types: set[str] = set()
+    used_rarities: set[int] = set()
 
-    used_types = set()
-    used_rarities = set()
+    def try_add(bounty: dict) -> bool:
+        if bounty["amount"] > num_max:
+            return False
+        bounties.append(bounty)
+        return True
+
     tries = 0
     max_tries = 1000 * num_bounties
     while len(bounties) < num_bounties + 1 and tries < max_tries:
         tries += 1
         bounty_type = random.choice(["rarity", "specific", "any"])
-
-        # to add a bit of randomness
         variation = random.uniform(0.85, 1.15)
         if len(bounties) == num_bounties:
-            variation *= 1.5
-            if level == 10:
-                variation *= 10
-        if bounty_type == "rarity":
-            margin = 0.2
-            rarity_i = random.randint(2, len(cattypes) - 2)
+            variation *= 1.5  # bonus bounty
 
+        if bounty_type == "rarity":
+            rarity_i = random.randint(2, len(cattypes) - 2)
             while True:
                 rarity = cattypes[rarity_i]
-                eligible_types = cattypes[rarity_i:]
-
-                prob = sum(data.type_dict[t] for t in eligible_types) / TOTAL_CAT_WEIGHT
+                prob = sum(data.type_dict[t] for t in cattypes[rarity_i:]) / TOTAL_CAT_WEIGHT
                 base_amount = max(1, round(avg_cats_needed * prob))
                 expected_total = base_amount / prob if prob > 0 else float("inf")
-
-                if abs(expected_total - avg_cats_needed) / avg_cats_needed <= margin or rarity_i == 0:
+                if abs(expected_total - avg_cats_needed) / avg_cats_needed <= 0.2 or rarity_i == 0:
                     break
                 rarity_i -= 1
-
             if rarity_i in used_rarities:
                 continue
-
-            used_rarities.add(rarity_i)
             amount = max(1, round(base_amount * variation))
+            if try_add(
+                {
+                    "id": 2,
+                    "progress": 0,
+                    "cat_type": rarity,
+                    "amount": amount,
+                    "desc": f"Catch {amount} {plural('cat', amount)} of {rarity} rarity and above",
+                }
+            ):
+                used_rarities.add(rarity_i)
 
-            if amount > num_max:
-                continue
-
-            bounties.append(
-                {"id": 2, "progress": 0, "cat_type": rarity, "amount": amount, "desc": f"Catch {amount} {plural('cat', amount)} of {rarity} rarity and above"}
-            )
         elif bounty_type == "any":
             if any(b["id"] == 0 for b in bounties):
                 continue
-
             amount = max(1, round(avg_cats_needed * variation / 2))
+            try_add({"id": 0, "progress": 0, "cat_type": "", "amount": amount, "desc": f"Catch {amount} {plural('cat', amount)} of any kind"})
 
-            if amount > num_max:
-                continue
-
-            bounties.append({"id": 0, "progress": 0, "cat_type": "", "amount": amount, "desc": f"Catch {amount} {plural('cat', amount)} of any kind"})
         else:
-            # pick a specific cat type not already used
-            if not (available_types := [cat for cat in cattypes if cat not in used_types]):
+            available = [cat for cat in cattypes if cat not in used_types]
+            if not available:
                 continue
-
-            available_types1 = available_types.copy()
             base_amount = None
             cat_type = None
-            for _ in available_types:
-                cat_type = random.choices(available_types1)[0]
-                prob = data.type_dict[cat_type] / TOTAL_CAT_WEIGHT
-                base_amount = avg_cats_needed * prob
-                available_types1.remove(cat_type)
+            candidates = available.copy()
+            while candidates:
+                cat_type = random.choice(candidates)
+                candidates.remove(cat_type)
+                base_amount = avg_cats_needed * (data.type_dict[cat_type] / TOTAL_CAT_WEIGHT)
                 if base_amount > 0.8:
                     break
-
             if base_amount is None or cat_type is None:
                 continue
-
             amount = max(1, round(base_amount * variation))
-
-            if amount > num_max:
-                continue
-
             if level > 4 and amount < 4:
-                # prevent too "luck based" bounties
-                continue
-
-            used_types.add(cat_type)
-            bounties.append(
+                continue  # prevent too luck-based bounties
+            if try_add(
                 {
                     "id": 1,
                     "progress": 0,
@@ -9010,70 +9813,59 @@ async def get_bounties(level: int) -> list[dict]:
                     "amount": amount,
                     "desc": f"Catch {amount} {get_emoji(cat_type.lower() + 'cat')} {plural('cat', amount)}",
                 }
-            )
+            ):
+                used_types.add(cat_type)
 
     return bounties
 
 
-async def get_perks(level: int, user: Profile) -> list[dict]:
-    level_data = catnip_list["levels"][level]
-    rarities = [r for r in level_data["weights"]]
-    weights = {rarity: level_data["weights"][rarity] for rarity in rarities}
+async def get_perks(level: int, user: Profile, do_rain: bool = True) -> list[dict]:
+    weights = catnip_list["levels"][level]["weights"]
+    rarity_names = list(weights.keys())
     perks = catnip_list["perks"]
-
-    current_perks = []
-    used_ids = set()
-    thelist = []
-    if user.perks:
-        for perk in user.perks:
-            p = perk.split("_")
-            thelist.append(perks[int(p[1]) - 1]["id"])
+    owned_ids = {perks[int(perk.split("_")[1]) - 1]["id"] for perk in user.perks or []}
+    current_perks: list[dict] = []
+    used_ids: set[str] = set()
 
     for _ in range(3):
-        luck = random.randint(1, 1000) / 10
-        total_weight = 0
-        current_rarity = "common"
+        roll = random.randint(1, 1000) / 10
+        cumulative = 0.0
+        current_rarity = rarity_names[0]
         for rarity, weight in weights.items():
-            total_weight += weight
-            if luck <= total_weight:
+            cumulative += weight
+            if roll <= cumulative:
                 current_rarity = rarity
                 break
+        rarity_index = rarity_names.index(current_rarity)
 
-        tries = 0
         selected_perk = None
-
-        while tries < 100:
-            luck = random.randint(1, 100)
-            total_weight = 0
-            i = 0
-            for perk in perks:
-                i += 1
-                total_weight += perk["weight"]
-
-                if perk["id"] in used_ids or (perk["exclusive"] == 1 and perk["id"] in thelist):  # me when im in thelist
+        for _ in range(100):
+            roll = random.randint(1, 100)
+            cumulative = 0.0
+            for i, perk in enumerate(perks, start=1):
+                cumulative += perk["weight"]
+                if perk["id"] in used_ids or (perk["exclusive"] == 1 and perk["id"] in owned_ids):
                     continue
-
+                if perk["id"] == "rain_boost" and not do_rain:
+                    continue
                 if all("pack" in p["id"] for p in current_perks) and "pack" in perk["id"]:
                     continue
-
-                if luck <= total_weight:
-                    effect = perk["values"][list(weights.keys()).index(current_rarity)]
-                    if effect == 0:
-                        continue
-
-                    selected_perk = {
-                        "id": perk["id"],
-                        "name": perk["name"],
-                        "values": perk["values"],
-                        "rarity": current_rarity,
-                        "uuid": f"{list(weights.keys()).index(current_rarity)}_{i}",
-                        "effect": effect,
-                    }
-
-                    break
+                if roll > cumulative:
+                    continue
+                effect = perk["values"][rarity_index]
+                if effect == 0:
+                    continue
+                selected_perk = {
+                    "id": perk["id"],
+                    "name": perk["name"],
+                    "values": perk["values"],
+                    "rarity": current_rarity,
+                    "uuid": f"{rarity_index}_{i}",
+                    "effect": effect,
+                }
+                break
             if selected_perk:
                 break
-            tries += 1
 
         if selected_perk:
             used_ids.add(selected_perk["id"])
@@ -9082,7 +9874,7 @@ async def get_perks(level: int, user: Profile) -> list[dict]:
     return current_perks
 
 
-async def level_down(user: Profile, message: discord.Interaction, ephemeral: bool = False) -> discord.Embed | None:
+async def level_down(user: Profile, message: discord.Interaction, ephemeral: bool = False) -> discord.ui.Container | None:
     if user.catnip_level == 0:
         return
 
@@ -9116,17 +9908,14 @@ async def level_down(user: Profile, message: discord.Interaction, ephemeral: boo
     removed_line = ""
 
     if user.perks and removed_perk:
-        rarities = ["Common", "Uncommon", "Rare", "Epic", "Legendary"]
         perk_rarity = int(removed_perk.split("_")[0])
-        perk_type = int(removed_perk.split("_")[1])
-        perk_data = catnip_list["perks"][perk_type - 1]
+        perk_data = catnip_list["perks"][int(removed_perk.split("_")[1]) - 1]
+        removed_line = f"\nYou lost your **{perk_data['name']} ({data.catnip_rarities[perk_rarity]})** perk."
 
-        removed_line = f"\nYou lost your **{perk_data['name']} ({rarities[perk_rarity]})** perk."
-
-    embed = discord.Embed(
-        title="❌ Mafia Level Failed",
+    embed = Container(
+        "## ❌ Mafia Level Failed",
+        f"**{name}**: *{quote}*\n\nLevel {user.catnip_level + 1} bounties failed!\nYou're now on level {user.catnip_level}.{removed_line}",
         color=Colors.red,
-        description=f"**{name}**: *{quote}*\n\nLevel {user.catnip_level + 1} bounties failed!\nYou're now on level {user.catnip_level}.{removed_line}",
     )
 
     log_stats("level_down", {"to": str(user.catnip_level)})
@@ -9134,8 +9923,11 @@ async def level_down(user: Profile, message: discord.Interaction, ephemeral: boo
     if ephemeral:
         return embed
 
+    view = LayoutView(timeout=1)
+    view.add_item(TextDisplay(f"<@{user.user_id}>"))
+    view.add_item(embed)
     assert isinstance(message.channel, GuildMessageable)
-    await message.channel.send(f"<@{user.user_id}>", embed=embed)
+    await message.channel.send(view=view)
 
 
 async def mafia_cutscene(interaction: discord.Interaction, user: Profile) -> None:
@@ -9208,7 +10000,7 @@ As you return to your hideout, you hear a howl in the distance."""
     button1 = Button(label="RUN!", style=ButtonStyle.blurple)
     button1.callback = button1_callback
     myview1.add_item(button1)
-    await interaction.response.send_message(content=text1, view=myview1, ephemeral=True)
+    await interaction.followup.send(content=text1, view=myview1, ephemeral=True)
 
 
 async def mafia_cutscene2(interaction: discord.Interaction, user: Profile) -> None:
@@ -9262,18 +10054,28 @@ So fine. Continue to torment us. You've won. Are you happy now?"""
     button1 = Button(label="'uhhhh'", style=ButtonStyle.blurple)
     button1.callback = button1_callback
     myview1.add_item(button1)
-    await interaction.response.send_message(content=text1, view=myview1, ephemeral=True)
+    await interaction.followup.send(content=text1, view=myview1, ephemeral=True)
 
 
-def describe_perk(perk: str, perks: list, global_user: User) -> tuple[int, dict, str]:
+def get_vote_streak_bonus(vote_streak: int) -> float:
+    hundreds, remainder = divmod(vote_streak, 100)
+    duration_bonus = sum(6000 / level for level in range(1, hundreds + 1))
+    duration_bonus += 60 * remainder / (hundreds + 1)
+    return duration_bonus
+
+
+def describe_perk(perk: str, global_user: User, *, effect: float | None = None) -> tuple[int, dict, str]:
     perk_rarity = int(perk.split("_")[0])
-    perk_data = perks[int(perk.split("_")[1]) - 1]
-    effect = perk_data["values"][perk_rarity]
+    perk_data = catnip_list["perks"][int(perk.split("_")[1]) - 1]
+    if effect is None:
+        effect = perk_data["values"][perk_rarity]
+    assert effect is not None
+    duration_bonus = get_vote_streak_bonus(global_user.vote_streak)
     desc = (
         perk_data.get("desc", "")
         .replace("percent", f"{effect:,}")
         .replace("triple_none", f"{effect / 2:g}")
-        .replace("timer_add_streak", f"{global_user.vote_streak:,}")
+        .replace("timer_add_streak", f"{duration_bonus / 60:g}")
     )
     return perk_rarity, perk_data, desc
 
@@ -9283,10 +10085,6 @@ async def catnip(message: discord.Interaction):
     assert message.guild is not None
     user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
     server = await Server.get_or_create(server_id=message.guild.id)
-
-    if not server.do_catnip:
-        await message.response.send_message("catnip is disabled in this server.", ephemeral=True)
-        return
 
     if not user.dark_market_active:
         await message.response.send_message("You don't have access to the catnip yet. Catch more cats to unlock it!", ephemeral=True)
@@ -9343,11 +10141,15 @@ async def catnip(message: discord.Interaction):
             else:
                 user.perk_selected = False
         else:
-            user.catnip_active += 86400
+            user.hibernation = True
             trigger_cutscene = True
         user.catnip_bought += 1
         user.first_quote_seen = False
         user.reroll = True
+        user.reroll_level = 0
+        user.perk1 = ""
+        user.perk2 = ""
+        user.perk3 = ""
 
         user.highest_catnip_level = max(user.highest_catnip_level, user.catnip_level)
 
@@ -9357,6 +10159,11 @@ async def catnip(message: discord.Interaction):
 
         log_stats("level_down", {"to": str(user.catnip_level)})
 
+        if user.catnip_level > 1 and not trigger_cutscene:
+            await perk_screen(interaction)
+        else:
+            await interaction.response.edit_message(view=await gen_main())
+
         if user.catnip_level == 8 and user.cutscene == 0:
             await mafia_cutscene(interaction, user)
         elif user.catnip_level == 10 and not trigger_cutscene:
@@ -9364,43 +10171,82 @@ async def catnip(message: discord.Interaction):
 You are meant to go up and down levels.
 You get absolutely no benefit from completing level 10.
 You can stop. That's okay. Seriously."""
-            await interaction.response.send_message(content=text, ephemeral=True)
+            await interaction.followup.send(content=text, ephemeral=True)
         elif trigger_cutscene and user.cutscene <= 1:
             await mafia_cutscene2(interaction, user)
-        elif user.catnip_level > 1:
-            await perk_screen(interaction)
-        else:
-            await interaction.response.edit_message(view=await gen_main())
 
     async def reroll(interaction: discord.Interaction) -> None:
+        assert interaction.guild is not None
+        user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
+        await user.refresh_from_db()
+
+        if user.reroll:
+            await interaction.response.send_message("your die rerolls through the floor", ephemeral=True)
+            return
+        if not user.perk_selected:
+            await interaction.response.send_message("You need to select a perk from your current level first!", ephemeral=True)
+            return
+
+        await perk_screen(interaction, True)
+
+    async def slot_screen(interaction: discord.Interaction, new_perk: str) -> None:
         assert interaction.guild is not None
         global_user = await User.get_or_create(user_id=interaction.user.id)
         user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
         await user.refresh_from_db()
-        perks = catnip_list["perks"]
-        rarities = ["Common", "Uncommon", "Rare", "Epic", "Legendary"]
-        rarity_colors = [get_emoji("common"), get_emoji("uncommon"), get_emoji("rare"), get_emoji("epic"), get_emoji("legendary")]
+
+        rarity_colors = catnip_rarity_emojis()
         emojied_options = {}
-        user_perks = user.perks
-        full_desc = ""
+        user_perks = user.perks or []
+
+        new_rarity, new_data, new_desc = describe_perk(new_perk, global_user)
+        new_text = f"{rarity_colors[new_rarity]} __{new_data.get('name', '')}__ ({data.catnip_rarities[new_rarity]})\n{new_desc}"
 
         for index, perk in enumerate(user_perks):
-            perk_rarity, perk_data, desc = describe_perk(perk, perks, global_user)
-            full_desc += f"{rarity_colors[perk_rarity]} {perk_data.get('name', '')} ({rarities[perk_rarity]})\n{desc}\n\n"
-            emojied_options[index + 1] = (f"{perk_data.get('name', '')} ({rarities[perk_rarity]})", rarity_colors[perk_rarity], desc.replace("**", ""))
+            perk_rarity, perk_data, desc = describe_perk(perk, global_user)
+            emojied_options[index + 1] = (
+                f"{perk_data.get('name', '')} ({data.catnip_rarities[perk_rarity]})",
+                rarity_colors[perk_rarity],
+                desc.replace("**", ""),
+            )
+
+        async def replace_perk(interaction: discord.Interaction, slot: str) -> None:
+            await user.refresh_from_db()
+            if user.reroll:
+                await interaction.response.send_message("your die rerolls through the floor", ephemeral=True)
+                return
+            if new_perk not in (user.perk1, user.perk2, user.perk3):
+                await interaction.response.send_message("That perk is no longer available to pick.", ephemeral=True)
+                return
+
+            h = list(user.perks) if user.perks else []
+            index = int(slot) - 1
+            if not 0 <= index < len(h):
+                await interaction.response.send_message(f"Failed to reroll! Perk slot {slot} not found. (Count: {len(h)})", ephemeral=True)
+                return
+
+            h[index] = new_perk
+            user.perks = h.copy()
+            user.reroll = True
+            user.reroll_level = 0
+            user.perk1 = ""
+            user.perk2 = ""
+            user.perk3 = ""
+            await user.save()
+
+            log_stats("perk_reroll", {"level": str(user.catnip_level)})
+
+            await interaction.response.edit_message(view=await gen_main())
 
         myview = LayoutView(timeout=VIEW_TIMEOUT)
-        options = [discord.SelectOption(label=f"Lv{k}: {t}", emoji=e, description=d, value=str(k)) for k, (t, e, d) in emojied_options.items()]
+        options = [discord.SelectOption(label=t, emoji=e, description=d, value=str(k)) for k, (t, e, d) in emojied_options.items()]
         perk_select = Select(
             "rr_type",
-            placeholder="Select a perk to reroll",
+            placeholder="Select a perk to replace",
             options=options,
-            on_select=lambda interaction, level: perk_screen(interaction, int(level), True),
+            on_select=replace_perk,
         )
-        perk_embed = Container("# Your Perks", full_desc)
-        myview.add_item(perk_embed)
-        action_row = ActionRow(perk_select)
-        myview.add_item(action_row)
+        myview.add_item(Container("# Select a perk to replace", f"Replacing with:\n{new_text}", ActionRow(perk_select)))
         await interaction.response.edit_message(view=myview)
 
     async def view_perks(interaction: discord.Interaction) -> None:
@@ -9409,62 +10255,128 @@ You can stop. That's okay. Seriously."""
         user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
         await user.refresh_from_db()
         perks = catnip_list["perks"]
-        rarities = ["Common", "Uncommon", "Rare", "Epic", "Legendary"]
-        rarity_colors = [get_emoji("common"), get_emoji("uncommon"), get_emoji("rare"), get_emoji("epic"), get_emoji("legendary")]
+        rarity_colors = catnip_rarity_emojis()
         user_perks = user.perks
-        full_desc = ""
 
+        perk_values: dict[str, float] = {}
+        perk_emojis: dict[str, list[str]] = {}
         for perk in user_perks:
-            perk_rarity, perk_data, desc = describe_perk(perk, perks, global_user)
-            full_desc += f"{rarity_colors[perk_rarity]} {perk_data.get('name', '')} ({rarities[perk_rarity]})\n{desc}\n\n"
+            perk_rarity, perk_data, _ = describe_perk(perk, global_user)
+            perk_id = perk_data["id"]
+            perk_values[perk_id] = perk_values.get(perk_id, 0) + perk_data["values"][perk_rarity]
+            perk_emojis.setdefault(perk_id, []).append(rarity_colors[perk_rarity])
 
-        if not user_perks:
-            full_desc = "You have no perks!"
         myview = LayoutView(timeout=VIEW_TIMEOUT)
-        perk_embed = Container("# Your Perks", full_desc)
+        perk_embed = Container("# Your Perks")
+
+        double_chance = perk_values.get("double", 0)
+        triple_chance = perk_values.get("triple_none", 0)
+        none_chance = triple_chance / 2
+        single_chance = 100 - triple_chance - none_chance - double_chance
+        if single_chance < 0:
+            single_chance = 0
+            double_chance = 100 - triple_chance - none_chance
+        if double_chance < 0:
+            double_chance = 0
+            none_chance = 33
+            triple_chance = 67
+        perk_values["double"] = double_chance
+        perk_values["triple_none"] = triple_chance
+        perk_values["none"] = none_chance
+        perk_values["double_boost"] = min(100, perk_values.get("double_boost", 0))
+
+        # non-pack perks
+        for current_perk in [
+            "double",
+            "triple_none",
+            "triple_ach",
+            "double_first",
+            "double_boost",
+            "rain_boost",
+            "bonus_catcher",
+            "timer_add",
+            "timer_add_streak",
+        ]:
+            if current_perk not in perk_emojis:
+                continue
+            perk_data = next(i for i in perks if i["id"] == current_perk)
+            emojis = "".join(perk_emojis[current_perk])
+            value = perk_values[current_perk]
+            duration_bonus = get_vote_streak_bonus(global_user.vote_streak)
+            desc = (
+                perk_data["desc"]
+                .replace("percent", f"{value:g}")
+                .replace("triple_none", f"{perk_values['none']:g}")
+                .replace("timer_add_streak", f"{duration_bonus / 60:g}")
+            )
+            if current_perk == "double_first":
+                desc += f" ({max(0, value - user.catnip_total_cats)} remaining)"
+            perk_embed.add_item(TextDisplay(f"{emojis} __{perk_data['name']}__\n{desc}"))
+
+        # pack perks
+        has_pack_perks = any("_pack" in key for key in perk_emojis)
+        if has_pack_perks:
+            pack_string = "__Pack Catcher__\n"
+            for current_perk in ["wooden_pack", "stone_pack", "bronze_pack", "silver_pack", "gold_pack", "platinum_pack"]:
+                if current_perk not in perk_emojis:
+                    continue
+                perk_data = next(i for i in perks if i["id"] == current_perk)
+                emojis = "".join(perk_emojis[current_perk])
+                value = perk_values[current_perk]
+                pack_emoji = get_emoji(current_perk.replace("_", ""))
+                pack_string += f"{emojis} **{value:g}%** chance for {pack_emoji}\n"
+            perk_embed.add_item(TextDisplay(pack_string.strip()))
+
+        async def send_breakdown(interaction: discord.Interaction) -> None:
+            view = LayoutView(timeout=1)
+            embed = Container()
+            for level_num, perk in enumerate(user_perks):
+                perk_rarity, perk_data, desc = describe_perk(perk, global_user)
+                embed.add_item(TextDisplay(f"{rarity_colors[perk_rarity]} __{perk_data.get('name', '')}__ (Level {level_num + 2})\n{desc}"))
+            view.add_item(embed)
+            await interaction.response.send_message(view=view, ephemeral=True)
+
+        if len(user_perks) == 0:
+            perk_embed.add_item(TextDisplay("You have no perks!"))
+        elif len(user_perks) > 2:
+            perk_embed.add_item(Separator())
+            breakdown_button = Button(label="Level Breakdown")
+            breakdown_button.callback = send_breakdown
+            perk_embed.add_item(ActionRow(breakdown_button))
+
         myview.add_item(perk_embed)
         await interaction.response.send_message(view=myview, ephemeral=True)
 
-    async def perk_screen(interaction: discord.Interaction, level: int = 0, reroll: bool = False) -> None:
+    async def perk_screen(interaction: discord.Interaction, reroll: bool = False) -> None:
         assert interaction.guild is not None
         global_user = await User.get_or_create(user_id=interaction.user.id)
         user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
 
         async def select_perk(interaction: discord.Interaction) -> None:
             await user.refresh_from_db()
-
             if user.perk_selected and not reroll:
                 await interaction.response.send_message("You have already selected a perk.", ephemeral=True)
                 return
             if reroll and user.reroll:
                 await interaction.response.send_message("your die rerolls through the floor", ephemeral=True)
                 return
-            if reroll and user.reroll_level and user.reroll_level != level:
-                await interaction.response.send_message(f"you already chose to reroll level {user.reroll_level}", ephemeral=True)
+            if reroll:
+                if not interaction.custom_id or interaction.custom_id not in (user.perk1, user.perk2, user.perk3):
+                    await interaction.response.send_message("That perk is no longer available to pick.", ephemeral=True)
+                    return
+                await slot_screen(interaction, interaction.custom_id)
                 return
 
             h = list(user.perks) if user.perks else []
-            if reroll:
-                # We use level-1 because level is 1-based (Lv1, Lv2, etc) defined in the UI
-                if 0 <= level - 1 < len(h):
-                    h[level - 1] = interaction.custom_id
-                else:
-                    await interaction.response.send_message(f"Failed to reroll! Perk slot {level} not found. (Count: {len(h)})", ephemeral=True)
-                    return
-                # Mark reroll as consumed
-                user.reroll = True
-            else:
-                user.perk_selected = True
-                h.append(interaction.custom_id)
-            user.perks = h[:]  # black magic
-
+            user.perk_selected = True
+            assert interaction.custom_id is not None
+            h.append(interaction.custom_id)
+            user.perks = h.copy()
             user.perk1 = ""
             user.perk2 = ""
             user.perk3 = ""
             await user.save()
-
             log_stats("perk_select", {"level": str(user.catnip_level)})
-
             await interaction.response.edit_message(view=await gen_main())
 
         if user.perk_selected and not reroll:
@@ -9474,50 +10386,34 @@ You can stop. That's okay. Seriously."""
             await interaction.response.send_message("your die rerolls through the floor", ephemeral=True)
             return
 
-        perks_data = catnip_list["perks"]
-        rarities = ["Common", "Uncommon", "Rare", "Epic", "Legendary"]
-        rarity_colors = [get_emoji("common"), get_emoji("uncommon"), get_emoji("rare"), get_emoji("epic"), get_emoji("legendary")]
-
+        rarity_colors = catnip_rarity_emojis()
         myview = LayoutView(timeout=VIEW_TIMEOUT)
-
         perk_embed = Container("# Select one of these perks!")
+        if reroll:
+            perk_embed.add_item(TextDisplay("Pick a perk, then choose which of your current perks it replaces."))
 
-        if user.perk1 and user.perk2 and user.perk3:
-            perks = [user.perk1, user.perk2, user.perk3]
-        elif level:
-            perks = [p["uuid"] for p in await get_perks(level, user)]
+        if user.perk1 and user.perk2 and user.perk3 and (not reroll or user.reroll_level == -1):
+            perk_uuids = [user.perk1, user.perk2, user.perk3]
         else:
-            perks = [p["uuid"] for p in await get_perks(user.catnip_level, user)]
+            perk_uuids = [p["uuid"] for p in await get_perks(user.catnip_level, user, server.do_rain)]
 
-        for i, perk in enumerate(perks):
-            perk_data = perks_data[int(perk.split("_")[1]) - 1]
-            effect = perk_data["values"][int(perk.split("_")[0])]
-
+        for perk in perk_uuids:
+            rarity, perk_data, desc = describe_perk(perk, global_user)
             button = Button(label="Select", style=ButtonStyle.blurple, custom_id=perk)
             button.callback = select_perk
-
             perk_embed.add_item(
                 Section(
-                    f"## {rarity_colors[int(perk.split('_')[0])]} {perk_data.get('name', '')} ({rarities[int(perk.split('_')[0])]})",
-                    f"{perk_data.get('desc', '')}".replace("percent", str(effect))
-                    .replace("triple_none", str(effect / 2))
-                    .replace("timer_add_streak", str(global_user.vote_streak)),
+                    f"## {rarity_colors[rarity]} {perk_data.get('name', '')} ({data.catnip_rarities[rarity]})",
+                    desc,
                     button,
                 )
             )
-            perks[i] = {
-                "uuid": perk,
-                "name": perk_data.get("name", ""),
-                "desc": perk_data.get("desc", ""),
-                "rarity": perk_data.get("rarity", ""),
-                "effect": effect,
-            }
 
-        user.perk1 = perks[0]["uuid"] if len(perks) > 0 else None
-        user.perk2 = perks[1]["uuid"] if len(perks) > 1 else None
-        user.perk3 = perks[2]["uuid"] if len(perks) > 2 else None
+        user.perk1 = perk_uuids[0] if len(perk_uuids) > 0 else "None"
+        user.perk2 = perk_uuids[1] if len(perk_uuids) > 1 else "None"
+        user.perk3 = perk_uuids[2] if len(perk_uuids) > 2 else "None"
         if reroll:
-            user.reroll_level = level
+            user.reroll_level = -1
         await user.save()
 
         perk_embed.add_item(TextDisplay("-# The catnip timer will not start until you begin your bounties."))
@@ -9525,33 +10421,32 @@ You can stop. That's okay. Seriously."""
         await interaction.response.edit_message(view=myview)
 
     async def help_screen(interaction: discord.Interaction) -> None:
-        desc = "Catnip is a prestige system where you pay cats to join your mafia and get perks and bounties!"
-        desc += "\n\n❓ **How it works:**"
-        desc += '\n- Press the "Begin" button to join the mafia and get your first perk and bounties.'
-        desc += "\n- Complete your bounties and pay the fee again to level up and get more perks and better bounties!"
-        desc += "\n- If you fail to pay in time, you will level down and lose your most recent perk."
-        desc += "\n- The timer only starts after you press 'Begin Bounties'."
-        desc += "\n\n⭐ **Perks:**"
-        desc += "\nPerks give you various bonuses like a chance to double cats cought, a chance of getting packs, etc. You can view your current perks with the 'View Perks' button."
-        desc += "\n\n⬆️ **Bounties:**"
-        desc += "\nBounties are tasks you need to complete before you can level up. They involve catching a certain number of cats of specific types or rarities. You can view your current bounties in the catnip menu."
-        help_embed = discord.Embed(title="Catnip Help", color=Colors.brown, description=desc)
-        await interaction.response.send_message(embed=help_embed, ephemeral=True)
+        desc = """Catnip is a prestige system where you pay cats to join your mafia and get perks and bounties!"
+
+❓ **How it works:**
+- Press the "Begin" button to join the mafia and get your first perk and bounties.
+- Complete your bounties and pay the fee again to level up and get more perks and better bounties!
+- If you fail to pay in time, you will level down and lose your most recent perk.
+- The timer only starts after you press "Begin Bounties".
+
+⭐ **Perks:**
+Perks give you various bonuses like a chance to double cats cought, a chance of getting packs, etc.
+You can view your current perks with the "View Perks" button.
+
+⬆️ **Bounties:**
+Bounties are tasks you need to complete before you can level up. They involve catching a certain number of cats of specific types or rarities.
+You can view your current bounties in the catnip menu."""
+        view = LayoutView(timeout=1)
+        view.add_item(Container(desc))
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     async def start_bounties(user_id: int) -> None:
         duration = catnip_list["levels"][user.catnip_level]["duration"]
+        has_streak_perk = any(catnip_list["perks"][int(perk.split("_")[1]) - 1]["id"] == "timer_add_streak" for perk in user.perks or [])
         duration_bonus = 0
-
-        for perk in user.perks or []:
-            perk_data = catnip_list["perks"][int(perk.split("_")[1]) - 1]
-            if perk_data["id"] != "timer_add_streak":
-                continue
-
+        if has_streak_perk:
             global_user = await User.get_or_create(user_id=user_id)
-            hundreds, remainder = divmod(global_user.vote_streak, 100)
-            duration_bonus = sum(6000 / level for level in range(1, hundreds + 1))
-            duration_bonus += 60 * remainder / (hundreds + 1)
-            break
+            duration_bonus = get_vote_streak_bonus(global_user.vote_streak)
 
         user.hibernation = False
         user.catnip_total_cats = 0
@@ -9576,13 +10471,21 @@ You can stop. That's okay. Seriously."""
             button.callback = confirm_begin
             confirmation_view.add_item(button)
             await interaction.response.send_message(
-                f"Your catnip expires <t:{user.catnip_active}:R>.\nAre you sure you want to start your bounties now?\nThis will remove the remaining catnip time you have.",
+                f"""Your catnip expires <t:{user.catnip_active}:R>.
+Are you sure you want to start your bounties now?
+This will remove the remaining perk time you have.""",
                 view=confirmation_view,
                 ephemeral=True,
             )
             return
 
         await start_bounties(interaction.user.id)
+        await interaction.response.edit_message(view=await gen_main())
+
+    async def refresh(interaction: discord.Interaction) -> None:
+        if interaction.user != message.user:
+            return await do_funny(interaction)
+        await user.refresh_from_db()
         await interaction.response.edit_message(view=await gen_main())
 
     async def gen_main() -> LayoutView:
@@ -9602,22 +10505,21 @@ You can stop. That's okay. Seriously."""
         bonus_complete = False
         name = ""
 
-        desc = "\n"
-        if user.hibernation:
-            desc += "\nThe timer for leveling up will **not start** until you begin your bounties.\n"
+        desc = []
 
         if user.catnip_level > 0 and user.catnip_level < 11:
+            bounties = ""
 
             def format_bounty(bounty_numstr: str) -> None:
-                nonlocal desc, all_complete, bonus_complete, bounties_complete
+                nonlocal bounties, all_complete, bonus_complete, bounties_complete
                 bounty_id = user[f"bounty_id_{bounty_numstr}"]
                 bounty_type = user[f"bounty_type_{bounty_numstr}"]
                 bounty_total = user[f"bounty_total_{bounty_numstr}"]
                 bounty_progress = user[f"bounty_progress_{bounty_numstr}"]
 
-                desc += "\n- "
+                bounties += "\n- "
                 if bounty_progress == bounty_total:
-                    desc += "✅ "
+                    bounties += "✅ "
                     if bounty_numstr == "bonus":
                         bonus_complete = True
                     else:
@@ -9626,44 +10528,38 @@ You can stop. That's okay. Seriously."""
                     all_complete = False
 
                 if bounty_progress == 0:
-                    desc += f"{bounty_data[bounty_id]['desc']}".replace("X", str(bounty_total))
+                    bounties += f"{bounty_data[bounty_id]['desc']}".replace("X", str(bounty_total))
                 else:
-                    desc += f"{bounty_data[bounty_id]['desc']}".replace("X", str(bounty_total - bounty_progress) + " more")
+                    bounties += f"{bounty_data[bounty_id]['desc']}".replace("X", str(bounty_total - bounty_progress) + " more")
 
                 icon = get_aura_emoji(bounty_type, user.cat_auras) if bounty_type else ""
-                desc = desc.replace("type", f"{icon} {bounty_type}")
+                bounties = bounties.replace("type", f"{icon} {bounty_type}")
 
             if not user.hibernation:
                 if user.bounties == 1:
-                    desc += "\n**__Bounty:__**"
+                    bounties += "**__Bounty:__**"
                 else:
-                    desc += "\n**__Bounties:__**"
+                    bounties += "**__Bounties:__**"
+
                 for slot in BOUNTY_SLOTS[: user.bounties]:
                     format_bounty(slot)
                 if bonus:
-                    desc += "\n**__Bonus Bounty:__**"
+                    bounties += "\n**__Reroll Bounty:__**"
                     format_bounty("bonus")
-                desc += "\n"
+
+                desc.append(bounties.strip())
+
                 if not all_complete:
-                    desc += f"\n**Pay Up!** {amount} {get_aura_emoji(cat_type, user.cat_auras)} {cat_type} after completing your bounties"
+                    desc.append(f"**Pay Up!** {amount} {get_aura_emoji(cat_type, user.cat_auras)} {cat_type} after completing your bounties")
                 else:
-                    desc += f"\n**Pay Up!** {amount} {get_aura_emoji(cat_type, user.cat_auras)} {cat_type} to proceed"
+                    desc.append(f"**Pay Up!** {amount} {get_aura_emoji(cat_type, user.cat_auras)} {cat_type} to proceed")
             else:
-                desc += "\nPress **Begin Bounties** to view your bounties and cost!"
+                desc.append("Press **Begin Bounties** to view your bounties and cost!")
+                desc.append("The timer for leveling up will **not start** until you begin your bounties.")
                 if user.catnip_active > time.time():
-                    desc += f"\nPerks expire <t:{user.catnip_active}:R>"
+                    desc.append(f"Perks expire <t:{user.catnip_active}:R>")
                 all_complete = False
 
-            colored = _bounty_progress_segments(user)
-            desc += f"\n\n**Level {level}** - {change}"
-            desc += f"\n{level} " + get_emoji("staring_square") * colored + "⬛" * (10 - colored) + f" {min(10, level + 1)}"
-        if level != 0 and not user.hibernation:
-            if user.catnip_active - int(time.time()) < 1800:
-                desc += f"\n\n**Hurry!** Levels down <t:{user.catnip_active}:R> ({duration}h total)"
-            elif user.catnip_active > time.time():
-                desc += f"\n\nLevels down <t:{user.catnip_active}:R> ({duration}h total)"
-
-        if user.catnip_level:
             if not user.first_quote_seen:
                 quote = quote_list["first"]
                 user.first_quote_seen = True
@@ -9673,25 +10569,34 @@ You can stop. That's okay. Seriously."""
             else:
                 quote = random.choice(quote_list["normal"])
             name = catnip_list["quotes"][level - 1]["name"]
-            desc = f"**{name}**: *{quote}*" + desc
+            desc.insert(0, f"**{name}**: *{quote}*")
+
+            desc.append("===")
+            colored = _bounty_progress_segments(user)
+            desc.append(
+                f"\n\n**Level {level}** - {change}\n{level} " + get_emoji("staring_square") * colored + "⬛" * (10 - colored) + f" {min(10, level + 1)}"
+            )
+
+            if not user.hibernation:
+                if user.catnip_active - int(time.time()) < 1800:
+                    desc.append(f"**Hurry!** Levels down <t:{user.catnip_active}:R> ({duration}h total)")
+                elif user.catnip_active > time.time():
+                    desc.append(f"Levels down <t:{user.catnip_active}:R> ({duration}h total)")
 
         myview = LayoutView(timeout=VIEW_TIMEOUT)
 
-        if name == "Lucian Jr":
-            name = "LucianJr"  # i hate file name conventions
-        filename = f"assets/images/mafia/{name}.png"
-
+        filename = f"{name.replace(' ', '')}.png"
         if name == "Whiskers" and user.catnip_level == 10:
-            filename = "assets/images/mafia/WhiskersII.png"
+            filename = "WhiskersII.png"
         if name == "Jeremy" and random.randint(1, 100) == 69:
-            filename = "assets/images/mafia/sus.png"
+            filename = "sus.png"
 
-        filename = "https://wsrv.nl/?url=raw.githubusercontent.com/milenakos/cat-bot/refs/heads/main/" + filename
+        filename = f"{config.GIT_REPO_LINK}/assets/images/mafia/{filename}"
 
-        if not desc or desc == "\n":
-            embed = Container(f"# Mafia - {rank} (Lv{level})")
+        if not desc:
+            embed = Container(f"# Mafia - {rank} (Level {level})")
         else:
-            embed = Container(Section(f"# Mafia - {rank} (Lv{level})", desc, Thumbnail(filename)))
+            embed = Container(Section(f"# Mafia - {rank} (Level {level})", desc[0], desc[1], Thumbnail(filename)), *desc[2:])
         action_row = ActionRow()
 
         if not user.perk_selected:
@@ -9745,13 +10650,20 @@ You can stop. That's okay. Seriously."""
 
         embed.add_item(action_row)
         myview.add_item(embed)
+
+        refresh_button = Button(emoji="🔄", label="Refresh", style=ButtonStyle.blurple)
+        refresh_button.callback = refresh
+        myview.add_item(ActionRow(refresh_button))
+
         return myview
 
     await message.response.send_message(view=await gen_main(), ephemeral=True)
     main_message = await message.original_response()
 
     if level_down_embed:
-        await message.followup.send(f"<@{user.user_id}>", embed=level_down_embed, ephemeral=True)
+        view = LayoutView(timeout=1)
+        view.add_item(level_down_embed)
+        await message.followup.send(view=view, ephemeral=True)
     await achemb(message, "dark_market", "followup")
     if user.cutscene >= 1:
         await achemb(message, "thanksforplaying", "followup")
@@ -9761,134 +10673,162 @@ You can stop. That's okay. Seriously."""
 
 @bot.tree.command(description="View your achievements (achs)")
 async def achievements(message: discord.Interaction):
-    # this is very close to /inv's ach counter
     assert message.guild is not None
+    if impostor_check(message):
+        return await do_funny(message)
     user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
     global_user = await User.get_or_create(user_id=message.user.id)
 
-    if user.funny >= 50:
-        await achemb(message, "its_not_working", "followup")
-
-    unlocked, minus_achs, minus_achs_count = count_achievements(user)
-    total_achs = len(ach_list) - minus_achs_count
-    minus_achs = "" if minus_achs == 0 else f" + {minus_achs}"
-
-    hidden_counter = 0
+    diffs = ["", "(Trivial)", "(Easy)", "(Normal)", "(Hard)", "(Insane)", "(Demonic)"]
 
     # this is a single page of the achievement list
-    async def gen_new(category: str) -> discord.Embed:
-        nonlocal message, unlocked, total_achs, hidden_counter
+    async def gen_page(interaction: discord.Interaction):
+        if message.user != interaction.user:
+            return await do_funny(interaction)
+        category = interaction.custom_id
+        assert category is not None
 
-        unlocked, minus_achs, minus_achs_count = count_achievements(user)
-        total_achs = len(ach_list) - minus_achs_count
+        await user.refresh_from_db()
+        await global_user.refresh_from_db()
+        unlocked, total_achs = count_achievements(user)
 
-        if minus_achs != 0:
-            minus_achs = f" + {minus_achs}"
+        ach_ids = get_category_achs(category)
+        unlocked_achs = sum([bool(user[k]) for k in ach_ids])
+
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        embed = Container(f"## {get_emoji('ach')}{get_emoji(data.ach_categories[category])} {category}")
+
+        if category == "Museum":
+            embed.add_item(TextDisplay("Achievements in this category are no longer obtainable, and don't count towards anything."))
         else:
-            minus_achs = ""
+            embed.add_item(TextDisplay(f"Total: {unlocked}/{total_achs}\nCategory: {unlocked_achs}/{len(ach_ids)}"))
 
-        hidden_suffix = ""
+        # pass 1
+        depths = {category: []}
+        children = {category: []}
+        for ach_id in ach_ids:
+            parent = ach_list[ach_id]["parent"]
+            depths[ach_id] = depths[parent].copy() + [parent]
+            children[ach_id] = []
+            children[parent].append(ach_id)
 
-        if category == "Hidden":
-            hidden_suffix = '\n\nThis is a "Hidden" category. Achievements here only show up after you complete them.'
-            hidden_counter += 1
-        else:
-            hidden_counter = 0
+        # pass 2
+        do_render = set()
+        for ach_id in ach_ids:
+            if ach_list[ach_id]["parent"] == category and category != "Museum":
+                do_render.add(ach_id)
+            if not user[ach_id]:
+                continue
+            adds = depths[ach_id] + children[ach_id]
+            do_render.add(ach_id)
+            for elem in adds:
+                do_render.add(elem)
 
-        newembed = discord.Embed(
-            title=category,
-            description=f"Achievements unlocked (total): {unlocked}/{total_achs}{minus_achs}{hidden_suffix}",
-            color=Colors.brown,
-        ).set_footer(text=rain_shill)
+        # pass 3
+        last_rendered = {}
+        for ach_id in ach_ids:
+            if ach_id in do_render:
+                last_rendered[ach_list[ach_id]["parent"]] = ach_id
 
-        global_user = await User.get_or_create(user_id=message.user.id)
-        if len(data.news_list) > len(global_user.news_state.strip()) or global_user.news_state.strip()[last_active_article] == "0":
-            newembed.set_author(name="You have unread news! /news")
+        # final render pass
+        lines = []
+        for ach_id in ach_ids:
+            if ach_id not in do_render:
+                continue
+            unlocked = user[ach_id]
+            ach_data = ach_list[ach_id]
+            if ach_id == "thanksforplaying" and unlocked:
+                ach_data["title"] = "Catnip Addict"
+                ach_data["description"] = "Uncover the mafia's truth"
+            breadcrumbs = ""
+            chain = depths[ach_id]
+            for i in range(1, len(chain)):
+                if i == len(chain) - 1:
+                    name = "line_end" if last_rendered.get(chain[i]) == ach_id else "line_split"
+                    if not user[chain[i]]:
+                        name += "_dead"
+                    elif not unlocked:
+                        name += "_inactive"
+                    breadcrumbs += get_emoji(name)
+                else:
+                    breadcrumbs += get_emoji("line" if last_rendered.get(chain[i]) != chain[i + 1] else "empty")
+            emoji_name = "ach"
+            if ach_data["difficulty"] == 6:
+                emoji_name = "demonic_" + emoji_name
+            if not unlocked:
+                emoji_name = "no_" + emoji_name
+            icon = get_emoji(emoji_name)
+            suffix = ach_data["description"] if unlocked else diffs[ach_data["difficulty"]]
+            lines.append(f"-# {breadcrumbs}{icon} **{ach_data['title']}** *{suffix}*")
 
-        for k, v in ach_list.items():
-            if v["category"] == category:
-                if k == "thanksforplaying":
-                    if user[k]:
-                        newembed.add_field(
-                            name=str(get_emoji("demonic_ach")) + " Catnip Addict",
-                            value="uncover the mafia's truth",
-                            inline=True,
-                        )
-                    else:
-                        newembed.add_field(
-                            name=str(get_emoji("no_demonic_ach")) + " Thanks For Playing",
-                            value="complete the story",
-                            inline=True,
-                        )
-                    continue
+        if len(lines) != len(ach_ids) and category != "Museum":
+            lines.append(f"-# *+{len(ach_ids) - len(lines)} undiscovered*")
 
-                icon = str(get_emoji("no_ach")) + " "
-                if user[k]:
-                    newembed.add_field(
-                        name=str(get_emoji("ach")) + " " + v["title"],
-                        value=v["description"],
-                        inline=True,
-                    )
-                elif category != "Hidden":
-                    newembed.add_field(
-                        name=icon + v["title"],
-                        value="???" if v["is_hidden"] else v["description"],
-                        inline=True,
-                    )
+        embed.add_item(Separator())
+        embed.add_item(TextDisplay("\n".join(lines)))
+        view.add_item(embed)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
-        return newembed
+    async def gen_main(interaction: discord.Interaction) -> None:
+        if message.user != interaction.user:
+            return await do_funny(interaction)
+        await user.refresh_from_db()
+        await global_user.refresh_from_db()
+        unlocked, total_achs = count_achievements(user)
 
-    # creates buttons at the bottom of the full view
-    def insane_view_generator(category: str) -> View:
-        myview = View(timeout=VIEW_TIMEOUT)
+        view = LayoutView(timeout=VIEW_TIMEOUT)
+        embed = Container(
+            f"## {get_emoji('ach')} Achievements ({unlocked}/{total_achs})",
+            "**Achievements** are goals within Cat Bot which let you discover various features and track your progress. "
+            "If you are ever unsure on what to do, try completing some!",
+        )
 
-        options = [
-            discord.SelectOption(label="Cat Hunt", emoji=get_emoji("staring_cat")),
-            discord.SelectOption(label="Commands", emoji="🤖"),
-            discord.SelectOption(label="Random", emoji="🙃"),
-            discord.SelectOption(label="Silly", emoji=get_emoji("sillycat")),
-            discord.SelectOption(label="Hard", emoji=get_emoji("demonic_ach")),
-            discord.SelectOption(label="Hidden", emoji="❓", description="Hidden achievements only show up after you complete them."),
-        ]
-        select = discord.ui.Select(placeholder=category, options=options)
+        # recommended achs
+        diff_map = {i: [] for i in range(1, 7)}
+        for ach_id in ach_names:
+            ach_data = ach_list[ach_id]
+            parent = ach_data["parent"]
+            is_category = parent in data.ach_categories
+            if user[ach_id] or (not is_category and not user[parent]) or parent == "Museum":
+                continue
+            difficulty = ach_data["difficulty"]
+            parent_title = parent if is_category else ach_list[parent]["title"]
+            icon = get_emoji("no_ach") if difficulty != 6 else get_emoji("no_demonic_ach")
+            diff_map[difficulty].append(f"{icon} **{ach_data['title']}** from {parent_title} *{diffs[difficulty]}*")
+        for v in diff_map.values():
+            random.shuffle(v)
+        picks = [value for values in diff_map.values() for value in values][:5]
+        if picks:
+            embed.add_item(TextDisplay(f"Here are some ideas:\n{'\n'.join(picks)}"))
+            embed.add_item(Separator())
 
-        async def callback_hell(interaction: discord.Interaction) -> None:
-            thing = select.values[0]
-            try:
-                await interaction.response.edit_message(embed=await gen_new(thing), view=insane_view_generator(thing))
-            except Exception:
-                pass
+        # category buttons
+        buttons = []
+        for title, category_emoji in data.ach_categories.items():
+            ach_ids = get_category_achs(title)
+            unlocked_achs = sum([bool(user[k]) for k in ach_ids])
+            if unlocked_achs == 0 and title == "Museum":
+                continue
+            button = Button(
+                label=title + (f" ({unlocked_achs}/{len(ach_ids)})" if title != "Museum" else ""),
+                emoji=get_emoji(category_emoji),
+                style=ButtonStyle.blurple,
+                custom_id=title,
+            )
+            button.callback = gen_page
+            buttons.append(button)
 
-            if hidden_counter == 3:
-                await interaction.followup.send("catnip is now located in /catnip.", ephemeral=True)
-            if hidden_counter == 5:
-                await interaction.followup.send("catnip is now located in /catnip.", ephemeral=True)
-            if hidden_counter == 10:
-                await interaction.followup.send("catnip is now located in /catnip.", ephemeral=True)
-            if hidden_counter == 15:
-                await interaction.followup.send("I meant it. catnip is now located in /catnip.", ephemeral=True)
-            if hidden_counter == 20:
-                await interaction.followup.send("I really meant it. catnip is now located in /catnip.\nOh wait, did you want that achievement?", ephemeral=True)
-                await achemb(message, "darkest_market", "followup")
-            if hidden_counter == 50:
-                await interaction.followup.send("I really, really meant it. catnip is now located in /catnip.", ephemeral=True)
-            if hidden_counter == 100:
-                await interaction.followup.send("Just go away.", ephemeral=True)
-            if hidden_counter == 1000:
-                await interaction.followup.send("911 theres a person who knocked on my door 1000 times get them out please", ephemeral=True)
+        for i in range(0, len(buttons), 2):
+            embed.add_item(ActionRow(*buttons[i : i + 2]))
 
-        select.callback = callback_hell
-        myview.add_item(select)
-        return myview
+        button = Button(label="Refresh", emoji="🔄", style=ButtonStyle.blurple, custom_id="refresh:achievements")
+        button.callback = as_button_callback(achievements.callback)
+        view.add_item(await nav_row(user, "ach"))
+        view.add_item(embed)
+        view.add_item(ActionRow(button))
+        await send_or_edit(interaction, view=view)
 
-    await message.response.send_message(
-        embed=await gen_new("Cat Hunt"),
-        ephemeral=True,
-        view=insane_view_generator("Cat Hunt"),
-    )
-
-    if unlocked >= 15:
-        await achemb(message, "achiever", "followup")
+    await gen_main(message)
 
     if global_user.tutorial_state == 6:
         global_user.tutorial_state = 7
@@ -9901,7 +10841,8 @@ async def achievements(message: discord.Interaction):
 @bot.tree.command(name="catch", description="Catch someone in 4k")
 async def catch_tip(message: discord.Interaction):
     await message.response.send_message(
-        f'Nope, that\'s the wrong way to do this.\nRight Click/Long Hold a message you want to catch > Select `Apps` in the popup > "{get_emoji("staring_cat")} catch"',
+        f"""Nope, that's the wrong way to do this.
+Right Click/Long Hold a message you want to catch > Select `Apps` in the popup > \"{get_emoji("staring_cat")} catch\"""",
         ephemeral=True,
     )
 
@@ -9918,7 +10859,15 @@ async def catch(message: discord.Interaction, msg: discord.Message):
         member = await message.guild.fetch_member(msg.author.id)
     except Exception:
         member = msg.author
-    result = await bot.loop.run_in_executor(None, msg2img.msg2img, msg, member)
+
+    try:
+        result = await bot.loop.run_in_executor(None, msg2img.msg2img, msg, member)
+    except Exception:
+        try:
+            await message.response.send_message("failed")
+        except Exception:
+            pass
+        return
 
     try:
         await message.response.send_message("cought in 4k", file=result)
@@ -9945,13 +10894,15 @@ async def catch(message: discord.Interaction, msg: discord.Message):
 
 
 async def refresh_auras(message: discord.Interaction | discord.Message, specific_cat: str | None = None) -> None:
-    assert message.guild is not None
+    guild_id = get_guild_id(message)
 
     def aura_case(idx: int, cat: str, total: str, maximum: str) -> str:
         column = f'p."cat_{cat}"'
         aura = f"p.cat_auras[{idx}]"
+        cleared = f"CASE WHEN {aura} IN ('y', 'c', 'p', 'a') THEN ' ' ELSE {aura} END"
         return (
-            f"CASE WHEN {aura} = 'r' THEN 'r' "
+            f"CASE WHEN COALESCE({maximum}, 0) = 0 THEN {cleared} "
+            f"WHEN {aura} = 'r' THEN 'r' "
             f"WHEN {column} = {maximum} THEN 'a' "
             f"WHEN {column} > {total} * 0.07 THEN 'p' "
             f"WHEN {column} > {total} * 0.04 THEN 'c' "
@@ -9963,24 +10914,28 @@ async def refresh_auras(message: discord.Interaction | discord.Message, specific
     if specific_cat is not None:
         idx = cattypes.index(specific_cat) + 1  # PostgreSQL array indexes start at 1.
         column = f'"cat_{specific_cat}"'
+        new_aura = aura_case(idx, specific_cat, "stats.total", "stats.maximum")
         await _get_pool().execute(
             f"""
             WITH stats AS (
-                SELECT SUM({column}) FILTER (WHERE {column} > 0) AS total, MAX({column}) AS maximum
+                SELECT SUM({column}) AS total, MAX({column}) AS maximum
                 FROM profile
-                WHERE guild_id = $1
+                WHERE guild_id = $1 AND {column} > 0
             )
             UPDATE profile AS p
-            SET cat_auras[{idx}] = {aura_case(idx, specific_cat, "stats.total", "stats.maximum")}
+            SET cat_auras[{idx}] = {new_aura}
             FROM stats
             WHERE p.guild_id = $1
+              AND (p.{column} > 0 OR p.cat_auras[{idx}] IN ('y', 'c', 'p', 'a'))
+              AND p.cat_auras[{idx}] IS DISTINCT FROM {new_aura}
             """,
-            message.guild.id,
+            guild_id,
         )
         return
 
     stats = ", ".join(
-        f'SUM("cat_{cat}") FILTER (WHERE "cat_{cat}" > 0) AS total_{idx}, MAX("cat_{cat}") AS maximum_{idx}' for idx, cat in enumerate(cattypes, start=1)
+        f'SUM("cat_{cat}") FILTER (WHERE "cat_{cat}" > 0) AS total_{idx}, MAX("cat_{cat}") FILTER (WHERE "cat_{cat}" > 0) AS maximum_{idx}'
+        for idx, cat in enumerate(cattypes, start=1)
     )
     auras = ", ".join(aura_case(idx, cat, f"stats.total_{idx}", f"stats.maximum_{idx}") for idx, cat in enumerate(cattypes, start=1))
     await _get_pool().execute(
@@ -9989,23 +10944,86 @@ async def refresh_auras(message: discord.Interaction | discord.Message, specific
             SELECT {stats}
             FROM profile
             WHERE guild_id = $1
+        ),
+        computed AS (
+            SELECT p.id, ARRAY[{auras}]::char(1)[] AS new_auras
+            FROM profile AS p, stats
+            WHERE p.guild_id = $1
         )
         UPDATE profile AS p
-        SET cat_auras = ARRAY[{auras}]
-        FROM stats
-        WHERE p.guild_id = $1
+        SET cat_auras = computed.new_auras
+        FROM computed
+        WHERE p.id = computed.id
+          AND p.cat_auras IS DISTINCT FROM computed.new_auras
         """,
-        message.guild.id,
+        guild_id,
     )
 
 
-# color-code order and metadata for the /leaderboards Aura tab (rainbow is most valuable)
-AURA_DISPLAY_NAMES = {"r": "Rainbow", "a": "Red", "p": "Pink", "c": "Cyan", "y": "Yellow"}
-AURA_ORDER = AURA_DISPLAY_NAMES.keys()
+# color-code order for the /leaderboards Aura tab (rainbow is most valuable)
+AURA_ORDER = data.aura_display_names.keys()
 
 
 def aura_emoji(code: str) -> str:
-    return get_emoji(AURA_DISPLAY_NAMES[code].lower())
+    return get_emoji(data.aura_display_names[code].lower())
+
+
+def ranked_metric(column: str, *, asc: bool = False) -> tuple[str, str]:
+    op = "<" if asc else ">"
+    return (
+        f"{column} {'ASC' if asc else 'DESC'}, user_id ASC",
+        f"(entry.{column} {op} target.{column}) OR (entry.{column} = target.{column} AND entry.user_id < target.user_id)",
+    )
+
+
+async def rainbow_aura_autocomplete(interaction: discord.Interaction, current: str) -> list[discord.app_commands.Choice[str]]:
+    assert interaction.guild is not None
+    user = await Profile.get_or_create(guild_id=interaction.guild.id, user_id=interaction.user.id)
+    return [
+        discord.app_commands.Choice(name=choice, value=choice)
+        for idx, choice in enumerate(cattypes)
+        if user.cat_auras[idx] == "r" and current.lower() in choice.lower()
+    ][:25]
+
+
+@bot.tree.command(description="permanently discard a rainbow aura")
+@discord.app_commands.describe(rainbow_aura="the rainbow aura to discard forever (a long time!)")
+@discord.app_commands.autocomplete(rainbow_aura=rainbow_aura_autocomplete)
+async def discardrainbowaura(message: discord.Interaction, rainbow_aura: str):
+    assert message.guild is not None
+
+    if rainbow_aura not in cattypes:
+        await message.response.send_message("bro what", ephemeral=True)
+        return
+
+    type_idx = cattypes.index(rainbow_aura)
+    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=message.user.id)
+    if user.cat_auras[type_idx] != "r":
+        await message.response.send_message(f"you dont have a rainbow aura for {rainbow_aura}", ephemeral=True)
+        return
+
+    async def confirm(interaction: discord.Interaction):
+        assert interaction.guild is not None
+        if interaction.user.id != message.user.id:
+            await do_funny(interaction)
+            return
+
+        await user.refresh_from_db()
+        if user.cat_auras[type_idx] != "r":
+            await interaction.response.edit_message(content=f"you no longer have a rainbow aura for {rainbow_aura}", view=None)
+            return
+
+        new_auras = user.cat_auras.copy()
+        new_auras[type_idx] = " "
+        user.cat_auras = new_auras
+        await user.save()
+        await interaction.response.edit_message(content=f"Rainbow Aura for {rainbow_aura} discarded!", view=None)
+
+    view = View(timeout=VIEW_TIMEOUT)
+    button = Button(label="Confirm")
+    button.callback = confirm
+    view.add_item(button)
+    await message.response.send_message(f"Are you sure you want to completely discard your {rainbow_aura} Rainbow aura forever?", view=view, ephemeral=True)
 
 
 @bot.tree.command(description="View the leaderboards (lbs)")
@@ -10018,7 +11036,10 @@ def aura_emoji(code: str) -> str:
 @discord.app_commands.autocomplete(cat_type=lb_type_autocomplete)
 async def leaderboards(
     message: discord.Interaction,
-    leaderboard_type: Literal["Cats", "Value", "Fast", "Slow", "Cattlepass", "Cookies", "Fish", "Pig", "Roulette Dollars", "Prisms", "Aura"] | None = None,
+    leaderboard_type: Literal[
+        "Cats", "Value", "Fast", "Slow", "Cattlepass", "Cookies", "Coffees", "Fish", "Pig", "Cat Dollars", "Prisms", "Aura", "Rain Started"
+    ]
+    | None = None,
     cat_type: str | None = None,
     locked: bool | None = None,
 ):
@@ -10030,22 +11051,25 @@ async def leaderboards(
         await message.response.send_message("invalid cattype", ephemeral=True)
         return
 
+    page_number = 0
+    last_page = 0
+
     # this fat function handles a single page
     async def lb_handler(interaction: discord.Interaction, type: str, do_edit: bool = True, specific_cat: str | None = "All") -> None:
-        nonlocal message
+        nonlocal message, page_number, last_page
         assert message.guild is not None
         if not specific_cat:
             specific_cat = "All"
 
-        messager = None
-        interactor = None
-
         # leaderboard top amount
         show_amount = 15
 
-        async def fetch_ranked(query: str, order_by: str, ahead_of: str, *args) -> list:
+        async def fetch_ranked(query: str, order_by: str, ahead_of: str, *args) -> tuple[list, list]:
+            nonlocal page_number, last_page
             user_parameter = len(args) + 1
-            top_query = f"SELECT * FROM ({query}) AS leaderboard ORDER BY {order_by} LIMIT ${user_parameter}"
+            offset_parameter = user_parameter + 1
+            top_query = f"SELECT * FROM ({query}) AS leaderboard ORDER BY {order_by} LIMIT ${user_parameter} OFFSET ${offset_parameter}"
+            count_query = f"SELECT COUNT(*) FROM ({query}) AS leaderboard"
             rank_query = f"""
                 SELECT target.*, 1 + (
                     SELECT COUNT(*) FROM ({query}) AS entry WHERE {ahead_of}
@@ -10053,298 +11077,231 @@ async def leaderboards(
                 FROM ({query}) AS target
                 WHERE target.user_id = ${user_parameter}
             """
-            if interaction.user.id == message.user.id:
-                top_rows, interaction_row = await asyncio.gather(
-                    _get_pool().fetch(top_query, *args, show_amount),
-                    _get_pool().fetchrow(rank_query, *args, interaction.user.id),
-                )
-                message_row = interaction_row
-            else:
-                top_rows, interaction_row, message_row = await asyncio.gather(
-                    _get_pool().fetch(top_query, *args, show_amount),
-                    _get_pool().fetchrow(rank_query, *args, interaction.user.id),
-                    _get_pool().fetchrow(rank_query, *args, message.user.id),
-                )
-            result = list(top_rows)
+
+            offset = page_number * show_amount
+            fetches = [
+                _get_pool().fetch(top_query, *args, show_amount, offset),
+                _get_pool().fetchval(count_query, *args),
+                _get_pool().fetchrow(rank_query, *args, interaction.user.id),
+            ]
+            if interaction.user.id != message.user.id:
+                fetches.append(_get_pool().fetchrow(rank_query, *args, message.user.id))
+            results = await asyncio.gather(*fetches)
+            top_rows, total_count, interaction_row = results[0], results[1], results[2]
+            message_row = interaction_row if interaction.user.id == message.user.id else results[3]
+
+            if not isinstance(total_count, int):
+                total_count = 0
+            last_page = max(0, (total_count - 1) // show_amount) if total_count else 0
+            if page_number > last_page:
+                page_number = last_page
+                top_rows = await _get_pool().fetch(top_query, *args, show_amount, page_number * show_amount)
+
+            page_rows = list(top_rows)
+            result = list(page_rows)
             visible_user_ids = {row["user_id"] for row in result}
             for row in (interaction_row, message_row):
-                if row and row["user_id"] not in visible_user_ids:
+                assert isinstance(row, asyncpg.Record)
+                if row["user_id"] not in visible_user_ids:
                     result.append(row)
                     visible_user_ids.add(row["user_id"])
-            return result
+            return page_rows, result
 
         string = ""
         bp_season = None
         unit = None
-        match type:
-            case "Cats":
-                unit = "cats"
+        final_value = None
+        catalog_section = None
+        guild_id = message.guild.id
+        query = order = ahead = None
+        args: list = [guild_id]
 
-                if specific_cat != "All":
-                    result = await fetch_ranked(
-                        f'SELECT user_id, "cat_{specific_cat}", cat_auras FROM profile WHERE guild_id = $1 AND "cat_{specific_cat}" > 0',
-                        f'"cat_{specific_cat}" DESC, user_id ASC',
-                        f'(entry."cat_{specific_cat}" > target."cat_{specific_cat}") OR (entry."cat_{specific_cat}" = target."cat_{specific_cat}" AND entry.user_id < target.user_id)',
-                        message.guild.id,
-                    )
-                    final_value = f"cat_{specific_cat}"
-                else:
-                    # dynamically generate sum expression, cast each value to bigint first to handle large totals
-                    cat_columns = [f'CAST("cat_{c}" AS BIGINT)' for c in cattypes]
-                    sum_expression = RawSQL("(" + " + ".join(cat_columns) + ") AS final_value")
-                    result = await fetch_ranked(
-                        f"SELECT user_id, {sum_expression} FROM profile WHERE guild_id = $1",
-                        "final_value DESC, user_id ASC",
-                        "(entry.final_value > target.final_value) OR (entry.final_value = target.final_value AND entry.user_id < target.user_id)",
-                        message.guild.id,
-                    )
-                    final_value = "final_value"
+        if type == "Aura":
+            unit = "auras"
+            if specific_cat in AURA_ORDER:
+                query = (
+                    f"SELECT user_id, (SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{specific_cat}') AS aura_count "
+                    f"FROM profile WHERE guild_id = $1 AND (SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{specific_cat}') > 0"
+                )
+                order, ahead = ranked_metric("aura_count")
+                final_value = "aura_count"
+            else:
+                # no yeah good luck
+                count_selects = ", ".join(f"(SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{a}') AS count_{a}" for a in AURA_ORDER)
+                total_select = "(" + " + ".join(f"(SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{a}')" for a in AURA_ORDER) + ") AS aura_total"
+                query = (
+                    f"SELECT user_id, {count_selects}, {total_select} FROM profile "
+                    "WHERE guild_id = $1 AND EXISTS (SELECT 1 FROM unnest(cat_auras) v WHERE v != ' ')"
+                )
+                order = "count_r DESC, count_a DESC, count_p DESC, count_c DESC, count_y DESC, user_id ASC"
+                aura_cols = [f"count_{a}" for a in AURA_ORDER]
+                ahead_parts = []
+                for i, col in enumerate(aura_cols):
+                    equal_prev = " AND ".join(f"entry.{c} = target.{c}" for c in aura_cols[:i])
+                    prefix = f"({equal_prev}) AND " if equal_prev else ""
+                    ahead_parts.append(f"({prefix}entry.{col} > target.{col})")
+                equal_all = " AND ".join(f"entry.{c} = target.{c}" for c in aura_cols)
+                ahead_parts.append(f"({equal_all} AND entry.user_id < target.user_id)")
+                ahead = " OR ".join(ahead_parts)
+                final_value = "aura_total"
+        elif type in data.simple_lbs:
+            unit, col, where = data.simple_lbs[type]
+            query = f"SELECT user_id, {col} FROM profile WHERE guild_id = $1 AND {where}"
+            order, ahead = ranked_metric(col)
+            final_value = col
+        else:
+            match type:
+                case "Cats":
+                    unit = "cats"
+                    catalog_button = Button(label="Catalogue")
+                    catalog_button.callback = as_button_callback(catalogue.callback)
+                    if specific_cat != "All":
+                        col = f'"cat_{specific_cat}"'
+                        query = f"SELECT user_id, {col}, cat_auras FROM profile WHERE guild_id = $1 AND {col} > 0"
+                        order, ahead = ranked_metric(col)
+                        final_value = f"cat_{specific_cat}"
+                        cat_count = await Profile.sum(final_value, f"guild_id = {guild_id}")
+                        catalog_section = Section(f"Total {specific_cat}s: {cat_count:,}", catalog_button)
+                    else:
+                        # dynamically generate sum expression, cast each value to bigint first to handle large totals
+                        cat_columns = [f'CAST("cat_{c}" AS BIGINT)' for c in cattypes]
+                        sum_expression = RawSQL("(" + " + ".join(cat_columns) + ") AS final_value")
+                        query = f"SELECT user_id, {sum_expression} FROM profile WHERE guild_id = $1"
+                        order, ahead = ranked_metric("final_value")
+                        final_value = "final_value"
 
-                    # find rarest
-                    rarest_counts = await _get_pool().fetchrow(
-                        "SELECT " + ", ".join(f'COUNT(*) FILTER (WHERE "cat_{cat}" > 0) AS "{cat}"' for cat in cattypes) + " FROM profile WHERE guild_id = $1",
-                        message.guild.id,
-                    )
-                    rarest = next((cat for cat in reversed(cattypes) if rarest_counts[cat]), None)
-
-                    if rarest and specific_cat != rarest:
-                        holder_count = rarest_counts[rarest]
-                        holder_rows = await _get_pool().fetch(
-                            f'SELECT user_id FROM profile WHERE guild_id = $1 AND "cat_{rarest}" > 0 LIMIT 10',
-                            message.guild.id,
+                        # find rarest
+                        rarest_counts = await _get_pool().fetchrow(
+                            "SELECT "
+                            + ", ".join(f'COUNT(*) FILTER (WHERE "cat_{cat}" > 0) AS "{cat}"' for cat in cattypes)
+                            + " FROM profile WHERE guild_id = $1",
+                            guild_id,
                         )
-                        catmoji = get_emoji(rarest.lower() + "cat")
-                        joined = f"{holder_count} people" if holder_count > 10 else ", ".join(f"<@{row['user_id']}>" for row in holder_rows)
-                        string = f"Rarest cat: {catmoji} ({joined}'s)\n\n"
-            case "Value":
-                unit = "value"
-                sums = []
-                for i in cattypes:
-                    if not i:
-                        continue
-                    weight = CAT_VALUES[i]
-                    sums.append(f'({weight}) * "cat_{i}"')
-                total_sum_expr = RawSQL("(" + " + ".join(sums) + ") AS final_value")
-                result = await fetch_ranked(
-                    f"SELECT user_id, {total_sum_expr} FROM profile WHERE guild_id = $1",
-                    "final_value DESC, user_id ASC",
-                    "(entry.final_value > target.final_value) OR (entry.final_value = target.final_value AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "final_value"
-            case "Fast":
-                unit = "sec"
-                result = await fetch_ranked(
-                    "SELECT user_id, time FROM profile WHERE guild_id = $1 AND time < 99999999999999",
-                    "time ASC, user_id ASC",
-                    "(entry.time < target.time) OR (entry.time = target.time AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "time"
-            case "Slow":
-                unit = "h"
-                result = await fetch_ranked(
-                    "SELECT user_id, timeslow FROM profile WHERE guild_id = $1 AND timeslow > 0",
-                    "timeslow DESC, user_id ASC",
-                    "(entry.timeslow > target.timeslow) OR (entry.timeslow = target.timeslow AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "timeslow"
-            case "Cattlepass":
-                start_date = datetime.datetime(2024, 12, 1, tzinfo=datetime.timezone.utc)
-                current_date = discord.utils.utcnow() + datetime.timedelta(hours=4)
-                full_months_passed = (current_date.year - start_date.year) * 12 + (current_date.month - start_date.month)
-                bp_season = config.battle["seasons"][str(full_months_passed)]
-                if current_date.day < start_date.day:
-                    full_months_passed -= 1
-                result = await fetch_ranked(
-                    "SELECT user_id, battlepass, progress FROM profile WHERE guild_id = $1 AND season = $2 AND (battlepass > 0 OR progress > 0)",
-                    "battlepass DESC, progress DESC, user_id ASC",
-                    "(entry.battlepass > target.battlepass) OR (entry.battlepass = target.battlepass AND entry.progress > target.progress) OR (entry.battlepass = target.battlepass AND entry.progress = target.progress AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                    full_months_passed,
-                )
-                final_value = "battlepass"
-            case "Cookies":
-                unit = "cookies"
-                result = await fetch_ranked(
-                    "SELECT user_id, cookies FROM profile WHERE guild_id = $1 AND cookies > 0",
-                    "cookies DESC, user_id ASC",
-                    "(entry.cookies > target.cookies) OR (entry.cookies = target.cookies AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "cookies"
-            case "Pig":
-                unit = "score"
-                result = await fetch_ranked(
-                    "SELECT user_id, best_pig_score FROM profile WHERE guild_id = $1 AND best_pig_score > 0",
-                    "best_pig_score DESC, user_id ASC",
-                    "(entry.best_pig_score > target.best_pig_score) OR (entry.best_pig_score = target.best_pig_score AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "best_pig_score"
-            case "Roulette Dollars":
-                unit = "cat dollars"
-                result = await fetch_ranked(
-                    "SELECT user_id, roulette_balance FROM profile WHERE guild_id = $1 AND roulette_balance != 100",
-                    "roulette_balance DESC, user_id ASC",
-                    "(entry.roulette_balance > target.roulette_balance) OR (entry.roulette_balance = target.roulette_balance AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "roulette_balance"
-            case "Prisms":
-                unit = "prisms"
-                result = await fetch_ranked(
-                    "SELECT user_id, COUNT(*) AS prism_count FROM prism WHERE guild_id = $1 GROUP BY user_id",
-                    "prism_count DESC, user_id ASC",
-                    "(entry.prism_count > target.prism_count) OR (entry.prism_count = target.prism_count AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "prism_count"
-            case "Fish":
-                unit = "fishes"
-                result = await fetch_ranked(
-                    "SELECT user_id, fish_caught FROM profile WHERE guild_id = $1 AND fish_caught != 0",
-                    "fish_caught DESC, user_id ASC",
-                    "(entry.fish_caught > target.fish_caught) OR (entry.fish_caught = target.fish_caught AND entry.user_id < target.user_id)",
-                    message.guild.id,
-                )
-                final_value = "fish_caught"
-            case "Aura":
-                unit = "auras"
-                if specific_cat in AURA_ORDER:
-                    _a = specific_cat
-                    _count_expr = RawSQL(f"(SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{_a}') AS aura_count")
-                    result = await Profile.collect_limit(
-                        ["user_id", _count_expr],
-                        f"guild_id = $1 AND (SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{_a}') > 0 ORDER BY aura_count DESC, user_id ASC",
-                        message.guild.id,
+                        rarest = next((cat for cat in reversed(cattypes) if rarest_counts[cat]), None)
+
+                        if rarest and specific_cat != rarest:
+                            holder_count = rarest_counts[rarest]
+                            holder_rows = await _get_pool().fetch(
+                                f'SELECT user_id FROM profile WHERE guild_id = $1 AND "cat_{rarest}" > 0 LIMIT 10',
+                                guild_id,
+                            )
+                            catmoji = get_emoji(rarest.lower() + "cat")
+                            joined = f"{holder_count} people" if holder_count > 10 else ", ".join(f"<@{row['user_id']}>" for row in holder_rows)
+                            catalog_section = Section(f"Rarest cat: {catmoji} ({joined}'s)", catalog_button)
+                case "Value":
+                    unit = "value"
+                    total_sum_expr = RawSQL("(" + " + ".join(f'({CAT_VALUES[i]}) * "cat_{i}"' for i in cattypes if i) + ") AS final_value")
+                    query = f"SELECT user_id, {total_sum_expr} FROM profile WHERE guild_id = $1"
+                    order, ahead = ranked_metric("final_value")
+                    final_value = "final_value"
+                case "Fast":
+                    unit = "sec"
+                    query = "SELECT user_id, time FROM profile WHERE guild_id = $1 AND time < 99999999999999"
+                    order, ahead = ranked_metric("time", asc=True)
+                    final_value = "time"
+                case "Slow":
+                    unit = "h"
+                    query = "SELECT user_id, timeslow FROM profile WHERE guild_id = $1 AND timeslow > 0"
+                    order, ahead = ranked_metric("timeslow")
+                    final_value = "timeslow"
+                case "Cattlepass":
+                    start_date = datetime.datetime(2024, 12, 1, tzinfo=datetime.UTC)
+                    current_date = discord.utils.utcnow() + datetime.timedelta(hours=4)
+                    full_months_passed = (current_date.year - start_date.year) * 12 + (current_date.month - start_date.month)
+                    bp_season = config.battle["seasons"][str(full_months_passed)]
+                    if current_date.day < start_date.day:
+                        full_months_passed -= 1
+                    query = "SELECT user_id, battlepass, progress FROM profile WHERE guild_id = $1 AND season = $2 AND (battlepass > 0 OR progress > 0)"
+                    order = "battlepass DESC, progress DESC, user_id ASC"
+                    ahead = (
+                        "(entry.battlepass > target.battlepass) OR (entry.battlepass = target.battlepass AND entry.progress > target.progress) OR "
+                        "(entry.battlepass = target.battlepass AND entry.progress = target.progress AND entry.user_id < target.user_id)"
                     )
-                    final_value = "aura_count"
-                else:
-                    _count_exprs = [RawSQL(f"(SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{a}') AS count_{a}") for a in AURA_ORDER]
-                    _total_expr = RawSQL(
-                        "(" + " + ".join(f"(SELECT COUNT(*) FROM unnest(cat_auras) v WHERE v = '{a}')" for a in AURA_ORDER) + ") AS aura_total"
-                    )
-                    result = await Profile.collect_limit(
-                        ["user_id", *_count_exprs, _total_expr],
-                        "guild_id = $1 AND EXISTS (SELECT 1 FROM unnest(cat_auras) v WHERE v != ' ') ORDER BY count_r DESC, count_a DESC, count_p DESC, count_c DESC, count_y DESC, user_id ASC",
-                        message.guild.id,
-                    )
-                    final_value = "aura_total"
-            case _:
-                # qhar
-                raise ValueError("Invalid leaderboard type")
+                    args.append(full_months_passed)
+                    final_value = "battlepass"
+                case "Prisms":
+                    unit = "prisms"
+                    query = "SELECT user_id, COUNT(*) AS prism_count FROM prism WHERE guild_id = $1 GROUP BY user_id"
+                    order, ahead = ranked_metric("prism_count")
+                    final_value = "prism_count"
+                case _:
+                    # qhar
+                    raise ValueError("Invalid leaderboard type")
+
+        assert query is not None and order is not None and ahead is not None
+        page_rows, result = await fetch_ranked(query, order, ahead, *args)
+        offset = page_number * show_amount
+
+        def lv_xp_req(level) -> int:
+            assert bp_season is not None
+            return 2000 if level >= len(bp_season) else bp_season[int(level) - 1]["xp"]
+
+        def find_placement(user_id: int):
+            for index, position in enumerate(result):
+                try:
+                    placement = position["placement"]
+                except KeyError:
+                    placement = offset + index + 1
+                if position["user_id"] == user_id:
+                    value = position[final_value]
+                    perc = math.floor((100 / lv_xp_req(value)) * position["progress"]) if type == "Cattlepass" else None
+                    return placement, value, perc
+            return 0, None, None
+
+        def tidy(placement: int, value):
+            if value is None:
+                return placement, value
+            if type == "Fast":
+                if value >= 99999999999999:
+                    placement = 0
+                return placement, round(value, 3)
+            if type == "Slow":
+                return (0 if value <= 0 else placement), value
+            if value <= 0 and type not in ("Cat Dollars", "Cattlepass"):
+                placement = 0
+            return placement, round(value)
 
         # find the placement of the person who ran the command and optionally the person who pressed the button
-        interactor_placement = 0
-        messager_placement = 0
-        interactor_perc = None
-        messager_perc = None
-        for index, position in enumerate(result):
-            # asyncpg.Record supports dict-style .get(), but Model (from Profile/Prism.collect_limit,
-            # still used by the Aura case) has its own .get() classmethod for DB lookups that shadows
-            # it - so this has to go through __getitem__/KeyError instead of relying on .get() existing
-            try:
-                placement = position["placement"]
-            except KeyError:
-                placement = index + 1
-            if position["user_id"] == interaction.user.id:
-                interactor_placement = placement
-                interactor = position[final_value]
-                if type == "Cattlepass":
-                    assert bp_season is not None
-                    if position[final_value] >= len(bp_season):
-                        lv_xp_req = 2000
-                    else:
-                        lv_xp_req = bp_season[int(position[final_value]) - 1]["xp"]
-                    interactor_perc = math.floor((100 / lv_xp_req) * position["progress"])
-            if interaction.user != message.user and position["user_id"] == message.user.id:
-                messager_placement = placement
-                messager = position[final_value]
-                if type == "Cattlepass":
-                    assert bp_season is not None
-                    if position[final_value] >= len(bp_season):
-                        lv_xp_req = 2000
-                    else:
-                        lv_xp_req = bp_season[int(position[final_value]) - 1]["xp"]
-                    messager_perc = math.floor((100 / lv_xp_req) * position["progress"])
+        interactor_placement, interactor, interactor_perc = find_placement(interaction.user.id)
+        if interaction.user.id == message.user.id:
+            messager_placement, messager, messager_perc = 0, None, None
+        else:
+            messager_placement, messager, messager_perc = find_placement(message.user.id)
+        interactor_placement, interactor = tidy(interactor_placement, interactor)
+        messager_placement, messager = tidy(messager_placement, messager)
 
-        if type == "Slow":
-            if interactor:
-                interactor = round(interactor / 3600, 2)
-            if messager:
-                messager = round(messager / 3600, 2)
+        def format_duration(num: float):
+            for threshold, name in ((31536000, "yrs"), (86400, "days"), (3600, "hrs"), (60, "mins")):
+                if num >= threshold:
+                    return round(num / threshold, 2), name
+            return (round(num, 2), "sec") if num >= 1 else (round(num, 3), "sec")
 
-        if type == "Fast":
-            if interactor:
-                interactor = round(interactor, 3)
-            if messager:
-                messager = round(messager, 3)
-
-        # dont show placements if they arent defined
-        if interactor and type != "Fast":
-            if interactor <= 0 and type != "Roulette Dollars":
-                interactor_placement = 0
-            if type != "Slow":
-                interactor = round(interactor)
-        elif interactor and type == "Fast" and interactor >= 99999999999999:
-            interactor_placement = 0
-
-        if messager and type != "Fast":
-            if messager <= 0 and type != "Roulette Dollars":
-                messager_placement = 0
-            if type != "Slow":
-                messager = round(messager)
-        elif messager and type == "Fast" and messager >= 99999999999999:
-            messager_placement = 0
+        def on_page(placement: int) -> bool:
+            return placement > 0 and offset < placement <= offset + show_amount
 
         emoji = ""
 
         # the little place counter
-        current = 1
+        current = offset + 1
         leader = False
-        for i in result[:show_amount]:
+        for i in page_rows:
             num = i[final_value]
 
             if type == "Cattlepass":
-                assert bp_season is not None
-                if i[final_value] >= len(bp_season):
-                    lv_xp_req = 2000
-                else:
-                    lv_xp_req = bp_season[int(i[final_value]) - 1]["xp"]
-                prog_perc = math.floor((100 / lv_xp_req) * i["progress"])
+                prog_perc = math.floor((100 / lv_xp_req(num)) * i["progress"])
                 string += f"{current}. Level **{num}** *({prog_perc}%)*: <@{i['user_id']}>\n"
             else:
-                if type == "Value":
-                    if num <= 0:
-                        break
-                    num = round(num)
-                elif type == "Fast" or type == "Slow":
+                if type in ("Fast", "Slow"):
                     if num >= 99999999999999 or num <= 0:
                         break
-                    if num >= 31536000:
-                        num = round(num / 31536000, 2)
-                        unit = "yrs"
-                    elif num >= 86400:
-                        num = round(num / 86400, 2)
-                        unit = "days"
-                    elif num >= 3600:
-                        num = round(num / 3600, 2)
-                        unit = "hrs"
-                    elif num >= 60:
-                        num = round(num / 60, 2)
-                        unit = "mins"
-                    elif num >= 1:
-                        num = round(num, 2)
-                        unit = "sec"
-                    else:
-                        num = round(num, 3)
-                        unit = "sec"
-                elif (type in ["Cookies", "Cats", "Pig", "Prisms", "Fish", "Aura"] and num <= 0) or (type == "Roulette Dollars" and num == 100):
+                    num, unit = format_duration(num)
+                elif type != "Cat Dollars" and num <= 0:
                     break
+                elif type == "Value":
+                    num = round(num)
+
                 if type == "Cats" and specific_cat != "All":
-                    emoji = get_aura_emoji(specific_cat, i["cat_auras"])
+                    emoji = get_aura_emoji(specific_cat, i["cat_auras"], short=True)
                 assert unit is not None
                 if type == "Aura":
                     if specific_cat in AURA_ORDER:
@@ -10366,53 +11323,45 @@ async def leaderboards(
             emoji = aura_emoji(specific_cat)
 
         # add the messager and interactor
-        if messager_placement > show_amount or interactor_placement > show_amount:
-            string += "...\n"
+        self_string = ""
+        if (messager_placement and not on_page(messager_placement)) or (interactor_placement and not on_page(interactor_placement)):
 
-            # setting up names
-            include_interactor = interactor_placement > show_amount and str(interaction.user.id) not in string
-            include_messager = messager_placement > show_amount and str(message.user.id) not in string
-            interactor_line = ""
-            messager_line = ""
-            if include_interactor:
+            def rank_line(placement: int, value, perc, mention: str) -> str:
                 if type == "Cattlepass":
-                    assert interactor_perc is not None
-                    interactor_line = f"{interactor_placement}\\. Level **{interactor}** *({interactor_perc}%)*: {interaction.user.mention}\n"
-                else:
-                    interactor_line = f"{interactor_placement}\\. {emoji} **{interactor:,}** {unit}: {interaction.user.mention}\n"
-            if include_messager:
-                if type == "Cattlepass":
-                    assert messager_perc is not None
-                    messager_line = f"{messager_placement}\\. Level **{messager}** *({messager_perc}%)*: {message.user.mention}\n"
-                else:
-                    messager_line = f"{messager_placement}\\. {emoji} **{messager:,}** {unit}: {message.user.mention}\n"
+                    assert perc is not None
+                    return f"{placement}\\. Level **{value}** *({perc}%)*: {mention}"
+                display_value, display_unit = format_duration(value) if type in ("Fast", "Slow") else (value, unit)
+                return f"{placement}\\. {emoji} **{display_value:,}** {display_unit}: {mention}"
 
-            # sort them correctly!
-            if messager_placement > interactor_placement:
-                # interactor should go first
-                string += interactor_line
-                string += messager_line
-            else:
-                # messager should go first
-                string += messager_line
-                string += interactor_line
+            lines = []
+            if interactor_placement and not on_page(interactor_placement):
+                lines.append((interactor_placement, rank_line(interactor_placement, interactor, interactor_perc, interaction.user.mention)))
+            if messager_placement and not on_page(messager_placement):
+                lines.append((messager_placement, rank_line(messager_placement, messager, messager_perc, message.user.mention)))
 
-        title = type + " Leaderboard"
-        if type == "Cats":
-            title = f"{specific_cat} {title}"
-        elif type == "Aura" and specific_cat in AURA_ORDER:
-            title = f"{AURA_DISPLAY_NAMES[specific_cat]} {title}"
-        title = "🏅 " + title
+            # sort them correctly! (higher placement number = worse rank = shown last)
+            self_string = "\n".join(line for _, line in sorted(lines, key=lambda entry: entry[0]))
 
-        embedVar = discord.Embed(title=title, description=string.rstrip(), color=Colors.brown).set_footer(text=rain_shill)
+        if not string:
+            string = "No entries yet. At least, that's my theory. A CAT BOT THE~~~"
 
-        global_user = await User.get_or_create(user_id=message.user.id)
+        myview = LayoutView(timeout=VIEW_TIMEOUT)
 
-        if len(data.news_list) > len(global_user.news_state.strip()) or global_user.news_state.strip()[last_active_article] == "0":
-            embedVar.set_author(name=f"{message.user} has unread news! /news")
+        async def on_lb_type(interaction: discord.Interaction, new_type: str) -> None:
+            nonlocal page_number
+            page_number = 0
+            await lb_handler(interaction, new_type, True)
 
-        # handle funny buttons
-        myview = View(timeout=VIEW_TIMEOUT)
+        async def on_filter_type(interaction: discord.Interaction, option: str) -> None:
+            nonlocal page_number
+            page_number = 0
+            await lb_handler(interaction, type, True, option)
+
+        async def change_page(interaction: discord.Interaction) -> None:
+            nonlocal page_number
+            assert interaction.custom_id is not None
+            page_number = int(interaction.custom_id)
+            await lb_handler(interaction, type, True, specific_cat)
 
         dropdown = None
         if type == "Cats":
@@ -10425,7 +11374,7 @@ async def leaderboards(
                 "cat_type_dd",
                 placeholder="Select a cat type",
                 options=dd_opts,
-                on_select=lambda interaction, option: lb_handler(interaction, type, True, option),
+                on_select=on_filter_type,
                 disabled=locked,
             )
         elif type == "Aura":
@@ -10433,7 +11382,7 @@ async def leaderboards(
             for a in AURA_ORDER:
                 dd_opts.append(
                     discord.SelectOption(
-                        label=AURA_DISPLAY_NAMES[a],
+                        label=data.aura_display_names[a],
                         emoji=aura_emoji(a),
                         value=a,
                         default=specific_cat == a,
@@ -10443,47 +11392,55 @@ async def leaderboards(
                 "aura_type_dd",
                 placeholder="Select an aura type",
                 options=dd_opts,
-                on_select=lambda interaction, option: lb_handler(interaction, type, True, option),
+                on_select=on_filter_type,
                 disabled=locked,
             )
 
-        emojied_options = {
-            "Cats": "🐈",
-            "Value": "🧮",
-            "Fast": "⏱️",
-            "Slow": "💤",
-            "Cattlepass": "⬆️",
-            "Cookies": "🍪",
-            "Fish": "🐟",
-            "Pig": "🎲",
-            "Roulette Dollars": "💰",
-            "Prisms": get_emoji("prism"),
-            "Aura": get_emoji("rainbow"),
-        }
-        options = [discord.SelectOption(label=k, emoji=v, default=k == type) for k, v in emojied_options.items()]
+        options = [discord.SelectOption(label=k, emoji=get_emoji(v), default=k == type) for k, v in data.lb_types.items()]
         lb_select = Select(
             "lb_type",
             placeholder="Select a leaderboard type",
             options=options,
-            on_select=lambda interaction, type: lb_handler(interaction, type, True),
+            on_select=on_lb_type,
+            disabled=locked,
         )
 
-        if not locked:
-            myview.add_item(lb_select)
-            if type in ("Cats", "Aura"):
-                assert dropdown is not None
-                myview.add_item(dropdown)
+        embedVar = Container()
+
+        global_user = await User.get_or_create(user_id=message.user.id)
+
+        embedVar.add_item(ActionRow(lb_select))
+        if type in ("Cats", "Aura"):
+            assert dropdown is not None
+            embedVar.add_item(ActionRow(dropdown))
+
+        if catalog_section:
+            embedVar.add_item(catalog_section)
+
+        embedVar.add_item(TextDisplay(string.rstrip()))
+        if self_string:
+            embedVar.add_item(Separator())
+            embedVar.add_item(TextDisplay(self_string))
+
+        if not locked and last_page > 0:
+            prev_button = Button(emoji="⬅️", disabled=page_number == 0, custom_id=str(page_number - 1))
+            next_button = Button(emoji="➡️", disabled=page_number >= last_page, custom_id=str(page_number + 1))
+            prev_button.callback = change_page
+            next_button.callback = change_page
+            embedVar.add_item(ActionRow(prev_button, next_button))
+
+        myview.add_item(embedVar)
 
         # just send if first time, otherwise edit existing
         try:
             if not do_edit:
                 raise ValueError
-            await interaction.response.edit_message(embed=embedVar, view=myview)
+            await interaction.response.edit_message(view=myview)
         except Exception:
-            await interaction.response.send_message(embed=embedVar, view=myview)
+            await interaction.response.send_message(view=myview)
 
         if leader:
-            await achemb(message, "leader", "followup")
+            await achemb(interaction, "leader", "followup", message.user)
 
         if global_user.tutorial_state == 5:
             global_user.tutorial_state = 6
@@ -10499,127 +11456,45 @@ async def leaderboards(
     await lb_handler(message, leaderboard_type, False, cat_type)
 
 
-@bot.tree.command(description="(ADMIN) Give cats to people")
-@discord.app_commands.default_permissions(manage_guild=True)
-@discord.app_commands.rename(person_id="user")
-@discord.app_commands.describe(person_id="who", amount="how many (negatives to remove)", cat_type="what")
-@discord.app_commands.autocomplete(cat_type=givecat_item_autocomplete)
-async def givecat(message: discord.Interaction, person_id: discord.User, cat_type: str, amount: int | None = None):
-    if amount is None:
-        amount = 1
-    if cat_type in CURRENCIES:
-        assert message.guild is not None
-        user = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-        info = CURRENCIES[cat_type]
-        user[info["field"]] += amount
-        await user.save()
+@bot.tree.command(description="LMAO TROLLED SO HARD :JOY:")
+async def fake(message: discord.Interaction):
+    if message.user.id in fakecooldown:
+        await message.response.send_message("your phone is overheating bro chill", ephemeral=True)
+        return
+    file = discord.File("assets/images/australian cat.png")
+    icon = get_emoji("egirlcat")
+    fakecooldown.add(message.user.id)
+    try:
         await message.response.send_message(
-            f"gave {person_id.mention} {amount:,} {plural(info['label'], amount)}",
-            allowed_mentions=discord.AllowedMentions(users=True),
+            str(icon) + ' eGirl cat hasn\'t appeared! Type "cat" to catch ratio!',
+            file=file,
         )
-        return
-    if cat_type.lower() in [i["name"].lower() for i in data.pack_data]:
-        assert message.guild is not None
-        user = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-        user[f"pack_{cat_type.lower()}"] += amount
-        await user.save()
-        await message.response.send_message(
-            f"gave {person_id.mention} {amount:,} {cat_type.capitalize()} {plural('Pack', amount)}",
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
-        return
-    if cat_type.lower() == "scratchcards":
-        assert message.guild is not None
-        user = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-        user.scratchcards += amount
-        await user.save()
-        await message.response.send_message(
-            f"gave {person_id.mention} {amount:,} {plural('Scratchcard', amount)}",
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
-        return
-    if cat_type.lower() == "prism":
-        if amount <= 0:
-            await message.response.send_message("amount must be positive for prisms", ephemeral=True)
-            return
-        assert message.guild is not None
-        created = 0
-        for _ in range(amount):
-            if await Prism.count("guild_id = $1", message.guild.id) >= len(prism_names):
-                break
-            selected_name = None
-            for name in prism_names:
-                if not await Prism.get_or_none(guild_id=message.guild.id, name=name):
-                    selected_name = name
-                    break
-            if not selected_name:
-                break
-            if youngest_prism := await Prism.collect("guild_id = $1 ORDER BY time DESC LIMIT 1", message.guild.id):
-                selected_time = max(round(time.time()), youngest_prism[0].time + 1)
-            else:
-                selected_time = round(time.time())
-            await Prism.create(
-                guild_id=message.guild.id,
-                user_id=person_id.id,
-                creator=message.user.id,
-                time=selected_time,
-                name=selected_name,
-            )
-            created += 1
-        if created == 0:
-            await message.response.send_message("This server has reached the prism limit.", ephemeral=True)
-            return
-        suffix = "" if created == amount else f" (server limit reached after {created})"
-        await message.response.send_message(
-            f"gave {person_id.mention} {created:,} {plural('Prism', created)}{suffix}",
-            allowed_mentions=discord.AllowedMentions(users=True),
-        )
-        return
-    if cat_type not in [*cattypes, "Random"] or (cat_type == "Random" and amount < 0):
-        await message.response.send_message("bro what", ephemeral=True)
-        return
-
-    assert message.guild is not None
-    user = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-    if cat_type == "Random":
-        weights = list(data.type_dict.values())
-        remaining_amount = amount
-        remaining_weight = sum(weights)
-        for rolled_type, weight in zip(cattypes, weights):
-            if remaining_amount <= 0 or remaining_weight <= 0:
-                break
-            if count := random.binomialvariate(remaining_amount, weight / remaining_weight):
-                user[f"cat_{rolled_type}"] += count
-            remaining_amount -= count
-            remaining_weight -= weight
-    else:
-        user[f"cat_{cat_type}"] += amount
-    await user.save()
-    text = f"gave {person_id.mention} {amount:,} {cat_type} {plural('cat', amount)}"
-    if person_id == bot.user:
-        text += ". you really didnt have to"
-    await message.response.send_message(text, allowed_mentions=discord.AllowedMentions(users=True))
+    except Exception:
+        await message.response.send_message("i dont have perms lmao here is the ach anyways", ephemeral=True)
+    await achemb(message, "trolled", "ephemeral")
 
 
-@bot.tree.command(name="setup", description="(ADMIN) Setup cat in current channel")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(name="setup", description="Setup cat in current channel")
 async def setup_channel(message: discord.Interaction):
     try:
         assert message.guild is not None
+        assert bot.user is not None
         assert isinstance(message.channel, GuildMessageable)
         guild = await bot.fetch_guild(message.guild.id)
         if isinstance(message.channel, discord.Thread):
             channel = await guild.fetch_channel(message.channel.parent_id)
         else:
             channel = await guild.fetch_channel(message.channel.id)
-        channel_permissions = channel.permissions_for(message.guild.me)
+        me = await guild.fetch_member(bot.user.id)
+        channel_permissions = channel.permissions_for(me)
         needed_perms = {
             "View Channel": channel_permissions.view_channel,
-            "Send Messages": channel_permissions.send_messages,
             "Attach Files": channel_permissions.attach_files,
         }
         if isinstance(message.channel, discord.Thread):
             needed_perms["Send Messages in Threads"] = channel_permissions.send_messages_in_threads
+        else:
+            needed_perms["Send Messages"] = channel_permissions.send_messages
 
         for name, value in needed_perms.copy().items():
             if value:
@@ -10647,8 +11522,7 @@ async def setup_channel(message: discord.Interaction):
     await message.response.send_message(await spawn_cat(message.channel.id))
 
 
-@bot.tree.command(description="(ADMIN) Undo the setup/unsetup")
-@discord.app_commands.default_permissions(manage_guild=True)
+@mod_group.command(description="Undo the setup/unsetup")
 async def forget(message: discord.Interaction):
     assert isinstance(message.channel, GuildMessageable)
     if channel := await Channel.get_or_none(channel_id=message.channel.id):
@@ -10658,26 +11532,7 @@ async def forget(message: discord.Interaction):
         await message.response.send_message("your an idiot there is literally no cat setupped in this channel you stupid")
 
 
-@bot.tree.command(description="LMAO TROLLED SO HARD :JOY:")
-async def fake(message: discord.Interaction):
-    if message.user.id in fakecooldown:
-        await message.response.send_message("your phone is overheating bro chill", ephemeral=True)
-        return
-    file = discord.File("assets/images/australian cat.png", filename="australian cat.png")
-    icon = get_emoji("egirlcat")
-    fakecooldown.add(message.user.id)
-    try:
-        await message.response.send_message(
-            str(icon) + ' eGirl cat hasn\'t appeared! Type "cat" to catch ratio!',
-            file=file,
-        )
-    except Exception:
-        await message.response.send_message("i dont have perms lmao here is the ach anyways", ephemeral=True)
-    await achemb(message, "trolled", "ephemeral")
-
-
-@bot.tree.command(description="(ADMIN) Force cats to appear/spawn")
-@discord.app_commands.default_permissions(manage_guild=True)
+@admin_group.command(description="Force cats to appear/spawn")
 @discord.app_commands.rename(cat_type="type")
 @discord.app_commands.describe(cat_type="select a cat type ok")
 @discord.app_commands.autocomplete(cat_type=cat_type_autocomplete)
@@ -10691,7 +11546,7 @@ async def forcespawn(message: discord.Interaction, cat_type: str | None = None):
 
     ch = await Channel.get_or_none(channel_id=message.channel.id)
     if ch is None:
-        await message.response.send_message("this channel is not /setup-ed", ephemeral=True)
+        await message.response.send_message("this channel is not /mod setup-ed", ephemeral=True)
         return
     if ch.cat:
         await message.response.send_message("there is already a cat", ephemeral=True)
@@ -10699,65 +11554,58 @@ async def forcespawn(message: discord.Interaction, cat_type: str | None = None):
     ch.yet_to_spawn = 0
     await ch.save()
     await spawn_cat(message.channel.id, cat_type, True)
-    await message.response.send_message("done!\n**Note:** you can use `/givecat` to give yourself cats, there is no need to spam this")
+    await message.response.send_message("done!")
 
 
-@bot.tree.command(description="(ADMIN) Give achievements to people")
-@discord.app_commands.default_permissions(manage_guild=True)
-@discord.app_commands.rename(person_id="user", ach_id="name")
-@discord.app_commands.describe(person_id="who", ach_id="name or id of the achievement")
-@discord.app_commands.autocomplete(ach_id=ach_autocomplete)
-async def giveachievement(message: discord.Interaction, person_id: discord.User, ach_id: str):
-    # check if ach is real
-    try:
-        valid = ach_id in ach_names
-    except KeyError:
-        valid = False
+@admin_group.command(description="Swap people's Cat Bot data")
+@discord.app_commands.describe(user1="First person in the swap", user2="Person to swap them with")
+async def swap(message: discord.Interaction, user1: discord.User, user2: discord.User):
+    async def confirmed(interaction: discord.Interaction) -> None:
+        assert message.guild is not None
+        if interaction.user.id != message.user.id:
+            return await do_funny(interaction)
 
-    if not valid and ach_id.lower() in ach_titles:
-        ach_id = ach_titles[ach_id.lower()]
-        valid = True
+        try:
+            profile1 = await Profile.get_or_create(guild_id=message.guild.id, user_id=user1.id)
+            profile2 = await Profile.get_or_create(guild_id=message.guild.id, user_id=user2.id)
 
-    assert message.guild is not None
-    person = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
+            profile1.user_id = message.id  # temp swap
+            await profile1.save()
+            profile2.user_id = user1.id
+            await profile2.save()
+            profile1.user_id = user2.id
+            await profile1.save()
 
-    if valid and ach_id == "thanksforplaying":
-        await message.response.send_message("HAHAHHAHAH\nno", ephemeral=True)
+            # prism shit
+            prisms1 = await Prism.collect("guild_id = $1 AND user_id = $2", message.guild.id, user1.id)
+            prisms2 = await Prism.collect("guild_id = $1 AND user_id = $2", message.guild.id, user2.id)
+            for p in prisms1:
+                p.user_id = user2.id
+                await p.save()
+            for p in prisms2:
+                p.user_id = user1.id
+                await p.save()
+
+            await interaction.response.edit_message(content="done! you can revert this by swapping them back lmao", view=None)
+        except Exception:
+            await interaction.response.edit_message(
+                content="ummmm something went wrong. if data was lost, please contact us at <https://discord.gg/staring> for extra assistance.",
+                view=None,
+            )
+
+    if user1.id == user2.id:
+        await message.response.send_message("pick two different people", ephemeral=True)
         return
 
-    if valid:
-        # if it is, do the thing
-        reverse = person[ach_id]
-        person[ach_id] = not reverse
-        await person.save()
-        color, title, icon = (
-            Colors.green,
-            "Achievement forced!",
-            "https://wsrv.nl/?url=raw.githubusercontent.com/staring-cat/emojis/main/ach.png",
-        )
-        if reverse:
-            color, title, icon = (
-                Colors.red,
-                "Achievement removed!",
-                "https://wsrv.nl/?url=raw.githubusercontent.com/staring-cat/emojis/main/no_ach.png",
-            )
-        ach_data = ach_list[ach_id]
-        embed = (
-            discord.Embed(
-                title=ach_data["title"],
-                description=ach_data["description"],
-                color=color,
-            )
-            .set_author(name=title, icon_url=icon)
-            .set_footer(text=f"for {person_id.name}" if person_id != bot.user else "for the coolest bot ever")
-        )
-        await message.response.send_message(person_id.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
-    else:
-        await message.response.send_message("i cant find that achievement! try harder next time.", ephemeral=True)
+    view = View(timeout=VIEW_TIMEOUT)
+    button = Button(style=ButtonStyle.red, label="Confirm")
+    button.callback = confirmed
+    view.add_item(button)
+    thing = f"Are you sure you want to swap the Cat Bot data of {user1.mention} and {user2.mention}? Please use this responsibly."
+    await message.response.send_message(thing, view=view, allowed_mentions=discord.AllowedMentions(users=True))
 
 
-@bot.tree.command(description="(ADMIN) Reset people")
-@discord.app_commands.default_permissions(manage_guild=True)
+@admin_group.command(description="Reset people")
 @discord.app_commands.rename(person_id="user")
 @discord.app_commands.describe(person_id="who")
 async def reset(message: discord.Interaction, person_id: discord.User):
@@ -10768,12 +11616,12 @@ async def reset(message: discord.Interaction, person_id: discord.User):
 
         try:
             profile = await Profile.get_or_create(guild_id=message.guild.id, user_id=person_id.id)
-            profile.guild_id = the_id
+            profile.guild_id = message.id
             await profile.save()
             async for p in Prism.filter("guild_id = $1 AND user_id = $2", message.guild.id, person_id.id):
-                p.guild_id = the_id
+                p.guild_id = message.id
                 await p.save()
-            await Restore.create(guild_id=message.guild.id, user_id=person_id.id, username=person_id.name, id=the_id)
+            await Restore.create(guild_id=message.guild.id, user_id=person_id.id, username=person_id.name, id=message.id)
             await interaction.response.edit_message(
                 content=f"Done! rip {person_id.mention}. f's in chat.\nyou can revert this in the next 7 days via `/undo`. contact us for older reverts: <https://discord.gg/staring>",
                 view=None,
@@ -10791,14 +11639,17 @@ async def reset(message: discord.Interaction, person_id: discord.User):
     thing = f"Are you sure you want to reset {person_id.mention}?"
     if person_id == bot.user:
         thing += " (this will make me sad)"
-    res = await message.response.send_message(thing, view=view, allowed_mentions=discord.AllowedMentions(users=True))
-    the_id = res.message_id
+    else:
+        thing += " Please use this responsibly."
+    await message.response.send_message(thing, view=view, allowed_mentions=discord.AllowedMentions(users=True))
 
 
-@bot.tree.command(description="(HIGH ADMIN) [VERY DANGEROUS] Reset/wipe all Cat Bot data of this server")
-@discord.app_commands.default_permissions(administrator=True)
+@admin_group.command(description="[VERY DANGEROUS] Reset/wipe all Cat Bot data of this server")
 async def nuke(message: discord.Interaction):
-    warning_text = "⚠️ This will completely reset **all** Cat Bot progress of **everyone** in this server. Spawn channels and their settings *will not be affected*.\nPress the button 5 times to continue."
+    warning_text = """⚠️ This will completely reset **all** Cat Bot progress of **everyone** in this server.
+Spawn channels and their settings *will not be affected*.
+
+Press the button 5 times to continue."""
     counter = 5
 
     async def gen(counter: int) -> View:
@@ -10854,8 +11705,7 @@ async def nuke(message: discord.Interaction):
     await message.response.send_message(warning_text, view=view)
 
 
-@bot.tree.command(description="(HIGH ADMIN) Undo/revert/restore nukes and resets")
-@discord.app_commands.default_permissions(administrator=True)
+@admin_group.command(description="Undo/revert/restore nukes and resets")
 @discord.app_commands.autocomplete(operation=undo_autocomplete)
 @discord.app_commands.describe(operation="pick the lowest/oldest operation if there are multiple")
 async def undo(message: discord.Interaction, operation: str):
@@ -10872,8 +11722,11 @@ async def undo(message: discord.Interaction, operation: str):
         if interaction.user.id != message.user.id:
             return await do_funny(interaction)
 
-        await entry.refresh_from_db()
-        if not entry:
+        try:
+            await entry.refresh_from_db()
+            if not entry:
+                raise ValueError
+        except Exception:
             await interaction.response.send_message("operation not found", ephemeral=True)
             return
 
@@ -10943,7 +11796,7 @@ async def undo(message: discord.Interaction, operation: str):
     button.callback = confirm
     view.add_item(button)
     await message.response.send_message(
-        "⚠️ Running this operation will restore to the state at the time of the reset. All progress made since will be lost with no way to revert. Still continue?",
+        "⚠️ Running this operation will restore to the state at the time of the reset. All progress made since will be lost forever. Still continue?",
         view=view,
     )
 
@@ -10997,7 +11850,7 @@ async def owner_restart(ctx: commands.Context) -> None:
         pass
     if vote_server:
         await vote_server.cleanup()
-    await bot.cat_bot_reload_hook("db" in ctx.message.content)  # pyright: ignore
+    await bot.cat_bot_reload_hook("db" in ctx.message.content)  # type: ignore
 
 
 @bot.command(name="sync")
@@ -11028,9 +11881,10 @@ async def owner_emojis(ctx: commands.Context) -> None:
 @bot.command(name="print")
 @is_bot_owner()
 async def owner_print(ctx: commands.Context, *, expr: str) -> None:
-    # just a simple one-line with no async (e.g. 2+3)
+    # just a simple one-line with no async (e.g. cat!print message.author)
+    message = ctx.message  # noqa: F841 (referenced by the eval below)
     try:
-        await ctx.reply(eval(expr))
+        await ctx.reply(str(eval(expr))[:1999])
     except Exception:
         try:
             await ctx.reply(str(traceback.format_exc())[-1900:])
@@ -11042,24 +11896,23 @@ async def owner_print(ctx: commands.Context, *, expr: str) -> None:
 @is_bot_owner()
 async def owner_eval(ctx: commands.Context, *, code: str) -> None:
     # complex eval, multi-line + async support
-    message = ctx.message  # noqa: F841 (referenced by the exec'd template below)
+    message = ctx.message
 
     spaced = ""
     for i in code.split("\n"):
         spaced += "  " + i + "\n"
 
-    wrapped = f"""async def go(message, bot):
- try:
-{spaced}
- except Exception:
-  await message.reply(str(traceback.format_exc())[-1900:])
-bot.loop.create_task(go(message, bot))
-    """
+    wrapped = "async def go(message, bot):\n" + spaced
 
     try:
-        exec(wrapped)  # noqa: S102
+        ns: dict = {}
+        exec(wrapped, globals(), ns)  # noqa: S102
+        await ns["go"](message, bot)
     except Exception:
-        await ctx.reply(str(traceback.format_exc())[-1900:])
+        try:
+            await ctx.reply(str(traceback.format_exc())[-1900:])
+        except Exception:
+            pass
 
 
 @bot.command(name="sql")
@@ -11076,7 +11929,7 @@ async def owner_sql(ctx: commands.Context, *, query: str) -> None:
     elif len(result) < 1900:
         await ctx.reply(result)
     else:
-        await ctx.reply(file=discord.File(io.StringIO(result), filename="result.txt"))  # pyright: ignore[reportArgumentType]
+        await ctx.reply(file=discord.File(io.BytesIO(result.encode()), filename="result.txt"))
 
 
 @bot.command(name="transfer")
@@ -11117,87 +11970,228 @@ async def owner_transfer(ctx: commands.Context, *, args: str = "") -> None:
     )
 
 
-@bot.command(name="undoreset")
+@bot.command(name="find")
 @is_bot_owner()
-async def owner_undoreset(ctx: commands.Context, *, args: str = "") -> None:
-    parts = args.split()
-    if len(parts) != 3:
-        await ctx.reply("usage: cat!undoreset <guild_id> <user_id> <reset_id>")
+async def owner_find(ctx: commands.Context, user_id: int, guild_id: int | None = None) -> None:
+    # syntax: cat!find <user_id> [<guild_id>]
+    total_cats = " + ".join(f'"cat_{c}"::bigint' for c in cattypes)
+    query = f"""SELECT id, user_id, guild_id,
+        (SELECT COUNT(*) FROM prism WHERE prism.guild_id = profile.guild_id AND prism.user_id = profile.user_id) AS prisms,
+        {total_cats} AS cats
+        FROM profile WHERE user_id = $1"""
+    args = [user_id]
+    if guild_id is not None:
+        query += " AND guild_id = $2"
+        args.append(guild_id)
+    rows = await _get_pool().fetch(query + " ORDER BY id", *args)
+    if not rows:
+        await ctx.reply("no profiles found")
         return
-    guild_id, user_id, reset_id = int(parts[0]), int(parts[1]), int(parts[2])
+    result = "\n".join(f"id={r['id']} user_id={r['user_id']} guild_id={r['guild_id']} prisms={r['prisms']:,} cats={r['cats']:,}" for r in rows)
+    if len(result) < 1900:
+        await ctx.reply(result)
+    else:
+        await ctx.reply(file=discord.File(io.BytesIO(result.encode()), filename="result.txt"))
 
-    if not (from_profile := await Profile.get_or_none(guild_id=reset_id, user_id=user_id)):
-        await ctx.reply(f"no profile found for {user_id} in {reset_id}")
-        return
 
-    if to_profile := await Profile.get_or_none(guild_id=guild_id, user_id=user_id):
-        await to_profile.delete()
+async def move_prisms(conn, from_profile: Profile, to_guild_id: int, to_user_id: int) -> int:
+    # moves prisms owned by from_profile, returns how many were deleted due to a name collision in the destination guild
+    taken = {p.name for p in await Prism.collect("guild_id = $1", to_guild_id, connection=conn)}
+    moved_ids = []
+    deleted_ids = []
+    for p in await Prism.collect("guild_id = $1 AND user_id = $2", from_profile["guild_id"], from_profile["user_id"], connection=conn):
+        if p.name in taken and from_profile["guild_id"] != to_guild_id:
+            deleted_ids.append(p.id)
+        else:
+            moved_ids.append(p.id)
+    if deleted_ids:
+        await conn.execute("DELETE FROM prism WHERE id = ANY($1)", deleted_ids)
+    if moved_ids:
+        await conn.execute("UPDATE prism SET guild_id = $1, user_id = $2 WHERE id = ANY($3)", to_guild_id, to_user_id, moved_ids)
+    return len(deleted_ids)
 
-    from_profile.guild_id = guild_id
 
-    prism_count = 0
-    async for p in Prism.filter("guild_id = $1 AND user_id = $2", reset_id, user_id):
-        await p.delete()
-        prism_count += 1
-
-    for c in cattypes:
-        # refund prisms as cats
-        from_profile[f"cat_{c}"] += prism_count
-
-    await from_profile.save()
-    await ctx.reply(f"successfully undone reset for {user_id} in {guild_id}")
+async def resolve_profile_id(conn, ref: str) -> int | None:
+    # accepts either a profile id or guild_id.user_id
+    try:
+        if "." in ref:
+            guild_id, user_id = ref.split(".")
+            profile = await Profile.get_or_none(fields=["id"], connection=conn, guild_id=int(guild_id), user_id=int(user_id))
+            return profile.id if profile else None
+        return int(ref)
+    except ValueError:
+        return None
 
 
 @bot.command(name="merge")
 @is_bot_owner()
-async def owner_merge(ctx: commands.Context, *, args: str = "") -> None:
-    parts = args.split()
-    if len(parts) != 3:
-        await ctx.reply("usage: cat!merge <guild_id> <from_user_id> <to_user_id>")
-        return
-    guild_id, from_user_id, to_user_id = int(parts[0]), int(parts[1]), int(parts[2])
+async def owner_merge(ctx: commands.Context, from_ref: str, to_ref: str) -> None:
+    # syntax: cat!merge <from_profile_id | guild_id.user_id> <to_profile_id | guild_id.user_id>
+    async with transaction() as conn:
+        from_id = await resolve_profile_id(conn, from_ref)
+        to_id = await resolve_profile_id(conn, to_ref)
+        if from_id is None or to_id is None:
+            await ctx.reply("profile not found")
+            return
+        if from_id == to_id:
+            await ctx.reply("profiles must be different")
+            return
 
-    from_profile = await Profile.get_or_create(guild_id=guild_id, user_id=from_user_id)
-    to_profile = await Profile.get_or_create(guild_id=guild_id, user_id=to_user_id)
+        rows = {
+            r["id"]: Profile(r, connection=conn) for r in await conn.fetch("SELECT * FROM profile WHERE id = ANY($1) ORDER BY id FOR UPDATE", [from_id, to_id])
+        }
+        if from_id not in rows or to_id not in rows:
+            await ctx.reply("profile not found")
+            return
+        src, dst = rows[from_id], rows[to_id]
 
-    # prisms
-    prism_count = 0
-    async for p in Prism.filter("guild_id = $1 AND user_id = $2", guild_id, from_user_id):
-        p.user_id = to_user_id
-        await p.save()
-        prism_count += 1
+        refunded = await move_prisms(conn, src, dst["guild_id"], dst["user_id"])
 
-    # cats
-    cat_count = 0
-    for i in cattypes:
-        to_profile[f"cat_{i}"] += from_profile[f"cat_{i}"]
-        cat_count += from_profile[f"cat_{i}"]
-        from_profile[f"cat_{i}"] = 0
+        columns = [f"cat_{c}" for c in cattypes] + list(ach_names)
+        new_values = {}
+        for col in cattypes:
+            new_values[f"cat_{col}"] = min(2147483647, src[f"cat_{col}"] + dst[f"cat_{col}"] + refunded)
+        for ach in ach_names:
+            new_values[ach] = bool(src[ach] or dst[ach])
 
-    # achs
-    ach_count = 0
-    for ach in ach_list:
-        if not from_profile[ach] or to_profile[ach]:
-            continue
-        to_profile[ach] = True
-        from_profile[ach] = False
-        ach_count += 1
+        # to profile gets everything, from profile is cleared
+        for col in columns:
+            dst[col] = new_values[col]
+        await dst.save()
+        for col in cattypes:
+            src[f"cat_{col}"] = 0
+        for ach in ach_names:
+            src[ach] = False
+        await src.save()
 
-    await to_profile.save()
-    await from_profile.save()
-
-    await ctx.reply(f"successfully merged {from_user_id} into {to_user_id} in {guild_id} ({prism_count:,} prisms, {cat_count:,} cats, {ach_count:,} achs)")
+    await ctx.reply(f"merged profile {from_id} into {to_id} ({refunded} {plural('prism', refunded)} refunded as cats)")
 
 
-@bot.command(name="news")
+@bot.command(name="move")
 @is_bot_owner()
-async def owner_news(ctx: commands.Context, *, announcement: str) -> None:
-    async for i in Channel.all():
-        try:
-            channeley = bot.get_partial_messageable(int(i.channel_id))
-            await channeley.send(announcement)
-        except Exception:
-            pass
+async def owner_move(ctx: commands.Context, from_ref: str, to_ref: str) -> None:
+    # syntax: cat!move <from_profile_id | guild_id.user_id> <to_profile_id | guild_id.user_id>
+    async with transaction() as conn:
+        from_id = await resolve_profile_id(conn, from_ref)
+        to_id = await resolve_profile_id(conn, to_ref)
+        if from_id is None or to_id is None:
+            await ctx.reply("profile not found")
+            return
+        if from_id == to_id:
+            await ctx.reply("profiles must be different")
+            return
+
+        rows = {
+            r["id"]: Profile(r, connection=conn) for r in await conn.fetch("SELECT * FROM profile WHERE id = ANY($1) ORDER BY id FOR UPDATE", [from_id, to_id])
+        }
+        if from_id not in rows or to_id not in rows:
+            await ctx.reply("profile not found")
+            return
+        src, dst = rows[from_id], rows[to_id]
+        guild_id, user_id = dst["guild_id"], dst["user_id"]
+
+        await conn.execute("DELETE FROM prism WHERE guild_id = $1 AND user_id = $2", guild_id, user_id)
+        await dst.delete()
+
+        refunded = await move_prisms(conn, src, guild_id, user_id)
+        src.guild_id = guild_id
+        src.user_id = user_id
+        for c in cattypes:
+            src[f"cat_{c}"] += refunded
+        await src.save()
+
+    await ctx.reply(
+        f"moved profile {from_id} to guild {guild_id} user {user_id}, deleted profile {to_id} ({refunded} {plural('prism', refunded)} refunded as cats)"
+    )
+
+
+@bot.command(name="copy")
+@is_bot_owner()
+async def owner_copy(ctx: commands.Context, from_ref: str, to_ref: str) -> None:
+    # syntax: cat!copy <from_profile_id | guild_id.user_id> <to_profile_id | guild_id.user_id>
+    async with transaction() as conn:
+        from_id = await resolve_profile_id(conn, from_ref)
+        to_id = await resolve_profile_id(conn, to_ref)
+        if from_id is None or to_id is None:
+            await ctx.reply("profile not found")
+            return
+        if from_id == to_id:
+            await ctx.reply("profiles must be different")
+            return
+
+        rows = {
+            r["id"]: Profile(r, connection=conn) for r in await conn.fetch("SELECT * FROM profile WHERE id = ANY($1) ORDER BY id FOR UPDATE", [from_id, to_id])
+        }
+        if from_id not in rows or to_id not in rows:
+            await ctx.reply("profile not found")
+            return
+        src, dst = rows[from_id], rows[to_id]
+        guild_id, user_id = dst["guild_id"], dst["user_id"]
+
+        await conn.execute("DELETE FROM prism WHERE guild_id = $1 AND user_id = $2", guild_id, user_id)
+        await dst.delete()
+
+        # prisms are unique per guild, so a copy can't keep the same name; colliding prisms are refunded as cats
+        taken = {p.name for p in await Prism.collect("guild_id = $1", guild_id, connection=conn)}
+        refunded = 0
+        for p in await Prism.collect("guild_id = $1 AND user_id = $2", src["guild_id"], src["user_id"], connection=conn):
+            if p.name in taken:
+                refunded += 1
+            else:
+                await Prism.create(
+                    connection=conn,
+                    user_id=user_id,
+                    guild_id=guild_id,
+                    time=p.time,
+                    creator=p.creator,
+                    name=p.name,
+                    catches_boosted=p.catches_boosted,
+                )
+
+        src_row = await conn.fetchrow("SELECT * FROM profile WHERE id = $1", from_id)
+        values = {k: v for k, v in src_row.items() if k not in ("id", "guild_id", "user_id")}
+        new = await Profile.create(connection=conn, guild_id=guild_id, user_id=user_id, **values)
+        for c in cattypes:
+            new[f"cat_{c}"] += refunded
+        await new.save()
+
+    await ctx.reply(
+        f"copied profile {from_id} to guild {guild_id} user {user_id}, replaced profile {to_id} ({refunded} {plural('prism', refunded)} refunded as cats)"
+    )
+
+
+async def discord_webhook(request: web.Request) -> web.Response:
+    # verify signature
+    try:
+        assert public_key is not None
+        signature = request.headers.get("X-Signature-Ed25519", "")
+        timestamp = request.headers.get("X-Signature-Timestamp", "")
+        raw_body = await request.read()
+        body = f"{timestamp}{raw_body.decode()}".encode()
+        public_key.verify(body, bytes.fromhex(signature))
+    except Exception:
+        return web.Response(text="bad", status=401)
+
+    json_data = await request.json()
+
+    response = web.Response(status=204)
+    await response.prepare(request)
+    await response.write_eof()
+
+    if (
+        json_data["type"] == 1
+        and json_data["event"]["type"] == "APPLICATION_AUTHORIZED"
+        and "integration_type" in json_data["event"]["data"]
+        and json_data["event"]["data"]["integration_type"] == 0
+    ):
+        event_data = json_data["event"]["data"]
+        guild = event_data["guild"]
+        user = event_data["user"]
+        guild_full = bot._connection._add_guild_from_data(guild)
+        user_full = await bot.fetch_user(user["id"])
+        await on_guild_join(guild_full, user_full)
+
+    return response
 
 
 async def recieve_vote(request: web.Request) -> web.Response:
@@ -11223,16 +12217,7 @@ async def recieve_vote(request: web.Request) -> web.Response:
 
 
 async def do_vote(user: User, created_at: float) -> None:
-    if user.vote_streak < 10:
-        extend_time = 24
-    elif user.vote_streak < 20:
-        extend_time = 36
-    elif user.vote_streak < 50:
-        extend_time = 48
-    elif user.vote_streak < 100:
-        extend_time = 60
-    else:
-        extend_time = 72
+    extend_time = get_streak_extend_time(user.vote_streak)
 
     if created_at - user.vote_time_topgg < 3600:
         return
@@ -11255,7 +12240,7 @@ async def do_vote(user: User, created_at: float) -> None:
     else:
         user.vote_streak += 1
 
-    user.vote_time_topgg = created_at
+    user.vote_time_topgg = int(created_at)
 
     channeley = await fetch_dm_channel(user)
 
@@ -11307,11 +12292,19 @@ async def check_supporter(request: web.Request) -> web.Response:
     request_json = await request.json()
 
     user = await User.get_or_create(user_id=int(request_json["user"]))
-    return web.Response(text="1" if user.premium else "0", status=200)
+    parts = []
+    if user.premium:
+        parts.append("supporter")
+    if user.plush_badge:
+        parts.append("plush")
+    return web.Response(text=str(parts), status=200)
 
 
 async def bake_gg_reward(request: web.Request) -> web.Response:
-    if request.headers.get("Authorization", "") != os.environ.get("BAKE_GG_WEBHOOK_TOKEN", ""):
+    bake_gg_token = os.environ.get("BAKE_GG_WEBHOOK_TOKEN", "")
+    if bake_gg_token == "":
+        return web.Response(text="Bake.gg webhook token not set", status=500)
+    if request.headers.get("Authorization", "") != bake_gg_token:
         return web.Response(text="Invalid or missing authorization token", status=401)
 
     try:
@@ -11335,15 +12328,58 @@ async def bake_gg_reward(request: web.Request) -> web.Response:
     return web.Response(text="Success", status=200)
 
 
+async def profile_embed(request: web.Request) -> web.Response:
+    try:
+        profile_id = int(request.match_info["profile_id"])
+        profile = await Profile.get_or_none(id=profile_id)
+        if not profile or not profile.sharing_enabled:
+            raise ValueError
+        u = await bot.fetch_user(profile.user_id)
+        server = await Server.get_or_create(server_id=profile.guild_id)
+    except Exception:
+        return web.Response(text="Invalid user ID", status=400)
+
+    embed, _ = await gen_inventory(profile.guild_id, u, None)
+    embed.add_item(TextDisplay(f"-# in {server.name} as of <t:{int(time.time())}:s>"))
+    view = LayoutView(timeout=1)
+    view.add_item(embed)
+    return web.json_response({"component": view.to_components()[0]})
+
+
+async def profile_wrapper(request: web.Request) -> web.Response:
+    user_agent = request.headers.get("User-Agent", "")
+    if "Discordbot" not in user_agent:
+        raise web.HTTPMovedPermanently("/")
+
+    profile_id = request.match_info["profile_id"]
+    html = f"""
+    <html>
+      <head><link
+        rel="discord:component-embed"
+        type="application/json"
+        href="https://catbot.link/profile/{profile_id}.json"
+      ></head>
+    </html>
+    """
+
+    return web.Response(text=html, content_type="text/html")
+
+
 # cat bot uses glitchtip (sentry alternative) for errors, here u can instead implement some other logic like dming the owner
 async def on_error(*args, **kwargs):
     raise  # noqa: PLE0704
 
 
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
-    # CommandNotFound/CheckFailure/UserInputError are expected noise (typos, non-owner cat!x attempts,
-    # missing args on owner commands) - anything else is a real bug, let on_error/sentry see it
     if isinstance(error, (commands.CommandNotFound, commands.CheckFailure, commands.UserInputError)):
+        return
+    if ctx.command and ctx.command.name in ("print", "eval"):
+        # owner print/eval errors
+        original = getattr(error, "original", error)
+        try:
+            await ctx.reply("".join(traceback.format_exception(type(original), original, original.__traceback__))[-1900:])
+        except Exception:
+            pass
         return
     raise error
 
@@ -11362,6 +12398,68 @@ async def start_tutorial(ctx: discord.Interaction) -> None:
     global_user = await User.get_or_create(user_id=ctx.user.id)
     if global_user.tutorial_state == 0:
         await ctx.followup.send(view=await get_tutorial_view(ctx.user.id), ephemeral=True)
+    if global_user.premium and not global_user.premium_welcome_seen:
+        embed = Container(
+            "## ✨ Thanks for supporting Cat Bot!",
+            f"""Here is a list of perks you just unlocked:
+- 🎨 Use `/supporter editprofile` to add a custom image, color, and emoji to your profile!
+- {get_emoji("nicecat_r")} Use `/supporter customcat` to get a cosmetic custom cat for your profile!
+- 🌠 Use `/supporter bless` to bless random Cat Bot users worldwide with doubled cats!
+- 👥 [Join our Discord server](https://discord.gg/staring) for an exclusive role!""",
+            accent_color=Colors.yellow,
+        )
+        view = LayoutView(timeout=1)
+        view.add_item(embed)
+        await ctx.followup.send(view=view, ephemeral=True)
+        global_user.premium_welcome_seen = True
+        await global_user.save()
+
+
+def patch_view_store() -> None:
+    # patches the memory leak from view hot reloading
+    VS = _uiv.ViewStore
+    if getattr(VS, "_catbot_patched", False):
+        return
+    VS._catbot_patched = True  # type: ignore
+    orig_add, orig_untrack = VS.add_view, VS.remove_message_tracking
+
+    def remove_message_tracking(self, message_id):
+        old = orig_untrack(self, message_id)
+        if old is not None:
+            pending = self.__dict__.setdefault("_catbot_pending", {})
+            previous = pending.pop(message_id, None)
+            if previous is not None:
+                previous[1].cancel()
+
+            entry: list = [old, None]
+
+            def expire():
+                if pending.get(message_id) is entry:
+                    del pending[message_id]
+
+                    if self._synced_message_views.get(message_id) is not old:
+                        old.stop()
+
+            entry[1] = asyncio.get_running_loop().call_later(120, expire)
+            pending[message_id] = entry
+        return old
+
+    def add_view(self, view, message_id=None):
+        if message_id is not None:
+            pending = self.__dict__.get("_catbot_pending")
+            entry = pending.pop(message_id, None) if pending else None
+            old = None
+            if entry is not None:
+                entry[1].cancel()
+                old = entry[0]
+            if old is None:
+                old = self._synced_message_views.get(message_id)
+            if old is not None and old is not view:
+                old.stop()
+        orig_add(self, view, message_id)
+
+    VS.add_view = add_view
+    VS.remove_message_tracking = remove_message_tracking
 
 
 async def setup(bot2: commands.AutoShardedBot) -> None:
@@ -11381,26 +12479,33 @@ async def setup(bot2: commands.AutoShardedBot) -> None:
         # copy the owner prefix commands too
         bot2.add_command(command)
 
+    # copy catch in 4k
     context_menu_command = discord.app_commands.ContextMenu(name="catch", callback=catch)
     context_menu_command.guild_only = True
     bot2.tree.add_command(context_menu_command)
 
+    # copy groups
+    bot2.tree.add_command(supporter_group)
+    bot2.tree.add_command(mod_group)
+    bot2.tree.add_command(admin_group)
+
     # copy all the events
     bot2.on_message = on_message
-    bot2.on_command_error = on_command_error  # type: ignore
-    bot2.on_error = on_error  # type: ignore
+    bot2.on_raw_message_edit = on_raw_message_edit  # type: ignore
+    bot2.on_command_error = on_command_error
+    bot2.on_error = on_error
     bot2.on_ready = on_ready  # type: ignore
-    bot2.on_guild_join = on_guild_join  # type: ignore
-    bot2.on_guild_update = on_guild_update  # type: ignore
     bot2.on_connect = on_connect  # type: ignore
     bot2.on_interaction = on_interaction  # type: ignore
 
     # finally replace the fake bot with the real one
     bot = bot2
 
+    patch_view_store()
+    register_persistent_rows()
+
     config.SOFT_RESTART_TIME = time.time()
 
-    vote_server = None
     if config.WEBHOOK_VERIFY and (not config.CLUSTERING or config.CLUSTERING_ZERO):
         app = web.Application()
         app.add_routes(
@@ -11408,6 +12513,9 @@ async def setup(bot2: commands.AutoShardedBot) -> None:
                 web.post("/", recieve_vote),
                 web.get("/supporter", check_supporter),
                 web.post("/bakegg", bake_gg_reward),
+                web.get("/{profile_id}", profile_wrapper),
+                web.get("/profile/{profile_id}.json", profile_embed),
+                web.post("/hook", discord_webhook),
             ]
         )
         vote_server = web.AppRunner(app)
@@ -11423,6 +12531,8 @@ async def setup(bot2: commands.AutoShardedBot) -> None:
 
 
 async def teardown(bot: commands.AutoShardedBot) -> None:
+    global murdered
+    murdered = True
     if vote_server:
         await vote_server.cleanup()
 
@@ -11458,6 +12568,9 @@ class Select(discord.ui.Select):
 
 class Container(discord.ui.Container):
     def __init__(self, *pre_children, **kwargs):
+        if "color" in kwargs:
+            kwargs["accent_color"] = kwargs["color"]
+            del kwargs["color"]
         if "accent_color" not in kwargs:
             kwargs["accent_color"] = Colors.brown
 
@@ -11478,7 +12591,7 @@ class Container(discord.ui.Container):
                     new_children.append(Separator())
                 else:
                     new_children.append(TextDisplay(child))
-            elif isinstance(child, Button):
+            elif isinstance(child, (Button, discord.ui.Select)):
                 new_children.append(ActionRow(child))
             else:
                 new_children.append(child)

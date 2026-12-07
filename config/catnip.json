@@ -2,19 +2,19 @@
   "perks": [
     {"id": "double", "exclusive": false, "name": "Lucky Catcher","desc":"**percent%** chance of **doubling** cats on catch.", "weight": 22.5, "values": [5, 7.5, 12.5, 25, 37.5]},
     {"id": "triple_none", "exclusive": false, "name": "Gambling Catcher", "desc":"**percent%** chance of **tripling** cats on catch, but **triple_none**% chance of getting **no** cats on catch.", "weight": 10, "values": [3, 4.5, 7.5, 15, 22.5]},
-    {"id": "wooden_pack","exclusive": false, "name": "Pack Catcher - Wooden", "desc":"**percent%** chance of getting a **wooden pack** on catch.", "weight": 2.5, "values": [1.5, 2.25, 3.75, 7.5, 11.25]},
+    {"id": "wooden_pack","exclusive": false, "name": "Pack Catcher - Wooden", "desc":"**percent%** chance of getting a **wooden pack** on catch.", "weight": 2.5, "values": [1.4, 2.1, 3.5, 7, 10.5]},
     {"id": "stone_pack", "exclusive": false, "name": "Pack Catcher - Stone", "desc":"**percent%** chance of getting a **stone pack** on catch.", "weight": 2.5, "values": [1, 1.5, 2.5, 5, 7.5]},
-    {"id": "bronze_pack", "exclusive": false, "name": "Pack Catcher - Bronze", "desc":"**percent%** chance of getting a **bronze pack** on catch.", "weight": 2.5, "values": [0.75, 1.125, 1.875, 3.75, 5.625]},
+    {"id": "bronze_pack", "exclusive": false, "name": "Pack Catcher - Bronze", "desc":"**percent%** chance of getting a **bronze pack** on catch.", "weight": 2.5, "values": [0.77, 1.155, 1.925, 3.85, 5.775]},
     {"id": "silver_pack", "exclusive": false, "name": "Pack Catcher - Silver", "desc":"**percent%** chance of getting a **silver pack** on catch.", "weight": 2.5, "values": [0.5, 0.75, 1.25, 2.5, 3.75]},
     {"id": "gold_pack", "exclusive": false, "name": "Pack Catcher - Gold", "desc":"**percent%** chance of getting a **gold pack** on catch.", "weight": 2.5, "values": [0.25, 0.375, 0.625, 1.25, 1.875]},
     {"id": "platinum_pack", "exclusive": false, "name": "Pack Catcher - Platinum", "desc":"**percent%** chance of getting a **platinum pack** on catch.", "weight": 2.5, "values": [0.125, 0.1875, 0.3125, 0.625, 0.9375]},
     {"id": "double_boost", "exclusive": false, "name": "Bright Catcher", "desc":"**percent%** chance of prisms boosting catches by **two rarities** when activated.", "weight": 5, "values": [10, 15, 25, 50, 75]},
-    {"id": "triple_ach", "exclusive": true, "name": "Purrcise Catcher", "desc":"Getting **Purrfection or All The Same** times on catch **triples** cats recieved.", "weight": 7.5, "values": [100, 0, 0, 0, 0]},
+    {"id": "triple_ach", "exclusive": true, "name": "Purrcise Catcher", "desc":"Getting **Purrfection or All The Same** times on catch **quadruples** cats recieved.", "weight": 7.5, "values": [100, 0, 0, 0, 0]},
     {"id": "timer_add", "exclusive": false, "name": "Time Manipulator", "desc":"**percent%** chance of adding **5 minutes** to catnip timer on catch.", "weight": 10, "values": [1, 1.5, 2.5, 5, 7.5]},
-    {"id": "timer_add_streak", "exclusive": true, "name": "Voting Booster", "desc":"Your vote streak **(timer_add_streak)** boosts catnip duration.", "weight": 5, "values": [0, 0, 0, 0, 100]},
-    {"id": "rain_boost", "exclusive": false, "name": "Rainy Catcher", "desc":"**percent%** chance of starting a **30s rain**.", "weight": 5, "values": [0.33, 0.5, 0.83, 1.66, 2.5]},
+    {"id": "timer_add_streak", "exclusive": true, "name": "Voting Booster", "desc":"Your vote streak boosts catnip duration by **timer_add_streak** minutes.", "weight": 5, "values": [0, 0, 0, 0, 100]},
+    {"id": "rain_boost", "exclusive": false, "name": "Rainy Catcher", "desc":"While not in Cat Rain, **percent%** chance of starting one with **10 cats**.", "weight": 5, "values": [0.33, 0.5, 0.83, 1.66, 2.5]},
     {"id": "double_first", "exclusive": false, "name": "Speedrunner", "desc":"The first **percent** cats caught each level always **double**.", "weight": 5, "values": [8, 12, 20, 40, 60]},
-    {"id": "bonus_catcher", "exclusive": false, "name": "Bonus Catcher", "desc":"Increase bonus cat chance by **percent%** on your catches. (max 2x increase)", "weight": 5, "values": [10, 15, 25, 50, 75]}
+    {"id": "bonus_catcher", "exclusive": false, "name": "Bonus Catcher", "desc":"Increase bonus minigame chance by **percent%** for your catches.", "weight": 5, "values": [20, 30, 50, 100, 150]}
   ],
 
   "quotes": [

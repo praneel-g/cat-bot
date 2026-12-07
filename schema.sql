@@ -8,6 +8,7 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+ALTER SYSTEM SET max_connections = 200;
 
 ALTER SCHEMA public OWNER TO cat_bot;
 COMMENT ON SCHEMA public IS '';
@@ -25,11 +26,11 @@ CREATE TABLE public.channel (
     yet_to_spawn bigint DEFAULT 0,
     appear character varying(4000) DEFAULT ''::character varying,
     cought character varying(4000) DEFAULT ''::character varying,
-    webhook character varying(255) DEFAULT ''::character varying,
     forcespawned boolean DEFAULT false,
     cattype character varying(20) DEFAULT ''::character varying,
     cat_rains bigint DEFAULT 0,
-    rain_should_end bigint DEFAULT 0
+    rain_should_end bigint DEFAULT 0,
+    is_ghost boolean DEFAULT false
 );
 
 ALTER TABLE public.channel OWNER TO cat_bot;
@@ -103,7 +104,6 @@ CREATE TABLE public.profile (
     first_quote_seen boolean DEFAULT false,
     funny integer DEFAULT 0,
     facts integer DEFAULT 0,
-    gambles smallint DEFAULT 0,
     "cat_Fine" integer DEFAULT 0,
     "cat_Nice" integer DEFAULT 0,
     "cat_Good" integer DEFAULT 0,
@@ -178,7 +178,6 @@ CREATE TABLE public.profile (
     sacrifice boolean DEFAULT false,
     not_like_that boolean DEFAULT false,
     gambling_one boolean DEFAULT false,
-    broke boolean DEFAULT false,
     secret boolean DEFAULT false,
     good_citizen boolean DEFAULT false,
     perfectly_balanced boolean DEFAULT false,
@@ -234,6 +233,8 @@ CREATE TABLE public.profile (
     weekly_cattypes smallint[] DEFAULT '{}'::smallint[],
     reminder_catch bigint DEFAULT 0,
     reminder_misc bigint DEFAULT 0,
+    reminder_weekly bigint DEFAULT 0,
+    reminder_season bigint DEFAULT 0,
     reminders_enabled boolean DEFAULT false,
     multilingual boolean DEFAULT false,
     debt boolean DEFAULT false,
@@ -248,6 +249,7 @@ CREATE TABLE public.profile (
     perfection_count integer DEFAULT 0,
     rain_participations integer DEFAULT 0,
     rain_minutes_started integer DEFAULT 0,
+    rain_thanks integer DEFAULT 0,
     reminders_set integer DEFAULT 0,
     cats_gifted integer DEFAULT 0,
     cat_gifts_recieved integer DEFAULT 0,
@@ -270,6 +272,9 @@ CREATE TABLE public.profile (
     pack_celestial integer DEFAULT 0,
     define boolean DEFAULT false,
     highlighted_stat character varying(30) DEFAULT 'time_records'::character varying,
+    highlighted_stat_two character varying(30) DEFAULT 'bp_current'::character varying,
+    highlighted_stat_three character varying(30) DEFAULT 'profile_value'::character varying,
+    highlighted_ach character varying(30) DEFAULT ''::character varying,
     puzzle_pieces integer DEFAULT 0,
     cookies bigint DEFAULT 0,
     cookieclicker boolean DEFAULT false,
@@ -280,7 +285,7 @@ CREATE TABLE public.profile (
     pig100 boolean DEFAULT false,
     sphere_easter_egg smallint DEFAULT 0,
     sphere_ach boolean DEFAULT false,
-    roulette_balance bigint DEFAULT 100,
+    casino_balance bigint DEFAULT 1000,
     roulette_wins integer DEFAULT 0,
     roulette_spins integer DEFAULT 0,
     roulette_winner boolean DEFAULT false,
@@ -296,16 +301,6 @@ CREATE TABLE public.profile (
     pack_valentine integer DEFAULT 0,
     valentine_user bigint DEFAULT 0,
     valentine_progress smallint DEFAULT 0,
-    coins integer DEFAULT 0,
-    stock_prsm integer DEFAULT 0,
-    stock_ctnp integer DEFAULT 0,
-    stock_pass integer DEFAULT 0,
-    stock_achs integer DEFAULT 0,
-    stock_rain integer DEFAULT 0,
-    buy_stock boolean DEFAULT false,
-    sell_stock boolean DEFAULT false,
-    seen_deposit boolean DEFAULT false,
-    last_ran_stocks bigint DEFAULT 0,
     ultimates_gifted smallint DEFAULT 0,
     last_catch bigint DEFAULT 0,
     last_catch_channel bigint DEFAULT 0,
@@ -321,7 +316,7 @@ CREATE TABLE public.profile (
     pro_fisher boolean DEFAULT false,
     bonus_catches integer DEFAULT 0,
     math_jumpscare boolean DEFAULT false,
-    scratchcards smallint DEFAULT 0,
+    pack_lucky integer DEFAULT 0,
     fish_coins bigint DEFAULT 0,
     fish_rod_level smallint DEFAULT 0,
     fish_rod_durability integer DEFAULT 0,
@@ -331,7 +326,44 @@ CREATE TABLE public.profile (
     fish_clover_durability integer DEFAULT 0,
     compact_inventory boolean DEFAULT true,
     master_baiter boolean DEFAULT false,
-    cat_auras char(1)[22] DEFAULT array_fill(' '::char(1), ARRAY[22])
+    cat_auras char(1)[22] DEFAULT array_fill(' '::char(1), ARRAY[22]),
+    voted_snake boolean DEFAULT false,
+    snaker boolean DEFAULT false,
+    blackjacks integer DEFAULT 0,
+    blackjack_wins integer DEFAULT 0,
+    twenty_one boolean DEFAULT false,
+    all_or_nothing boolean DEFAULT false,
+    imagine_deleting boolean DEFAULT false,
+    crasher boolean DEFAULT false,
+    beggar boolean DEFAULT false,
+    fuwu boolean DEFAULT false,
+    cancer boolean DEFAULT false,
+    cellua boolean DEFAULT false,
+    infinite boolean DEFAULT false,
+    cataine_addict boolean DEFAULT false,
+    rugpulled boolean DEFAULT false,
+    broke boolean DEFAULT false,
+    buy_stock boolean DEFAULT false,
+    sell_stock boolean DEFAULT false,
+    minigamer boolean DEFAULT false,
+    blackjacker boolean DEFAULT false,
+    all_done boolean DEFAULT false,
+    weekly_demon boolean DEFAULT false,
+    packer boolean DEFAULT false,
+    super_packer boolean DEFAULT false,
+    lucky_packy boolean DEFAULT false,
+    failed boolean DEFAULT false,
+    tiktoker boolean DEFAULT false,
+    sharing_enabled boolean DEFAULT false,
+    pack_pumpkin integer DEFAULT 0,
+    cathub boolean DEFAULT false,
+    ghosts_caught smallint DEFAULT 0,
+    pumpkin_packer boolean DEFAULT false,
+    ghost_buster boolean DEFAULT false,
+    ghost_fast boolean DEFAULT false,
+    ghost_fine boolean DEFAULT false,
+    ghost_rare boolean DEFAULT false,
+    aura_tutorial_seen boolean DEFAULT false
 );
 
 ALTER TABLE public.profile OWNER TO cat_bot;
@@ -378,6 +410,7 @@ CREATE TABLE public."user" (
     emoji character varying(255) DEFAULT ''::character varying,
     color character varying(255) DEFAULT ''::character varying,
     image character varying(255) DEFAULT ''::character varying,
+    custom_image character varying(255) DEFAULT ''::character varying,
     premium boolean DEFAULT false,
     claimed_free_rain boolean DEFAULT false,
     rain_minutes smallint DEFAULT 0,
@@ -403,7 +436,10 @@ CREATE TABLE public."user" (
     puzzle_badge boolean DEFAULT false,
     plush_badge boolean DEFAULT false,
     second_birthday_badge boolean DEFAULT false,
-    tutorial_state smallint DEFAULT 0
+    tutorial_state smallint DEFAULT 0,
+    snake_dms boolean DEFAULT true,
+    last_inventory_view bigint DEFAULT 0,
+    premium_welcome_seen boolean DEFAULT false
 );
 
 ALTER TABLE public."user" OWNER TO cat_bot;
@@ -411,13 +447,8 @@ ALTER TABLE public."user" OWNER TO cat_bot;
 CREATE TABLE public.server (
     server_id bigint NOT NULL,
     only_setupped_channels boolean DEFAULT false,
-    do_reactions boolean DEFAULT true,
     do_responses boolean DEFAULT true,
     do_rain boolean DEFAULT true,
-    do_catnip boolean DEFAULT true,
-    auto_delete_achievements boolean DEFAULT false,
-    auto_delete_catches boolean DEFAULT false,
-    mute_achievements boolean DEFAULT false,
     anti_double_catch boolean DEFAULT false,
     legacy_catching boolean DEFAULT false,
     name text DEFAULT '',
@@ -435,61 +466,27 @@ CREATE TABLE public.restore (
 
 ALTER TABLE public.restore OWNER TO cat_bot;
 
-CREATE TABLE public.portfoliohistory (
-    id integer NOT NULL,
-    user_id bigint NOT NULL,
-    time bigint NOT NULL,
-    type character varying(1) NOT NULL,
-    ticker character varying(10) DEFAULT NULL,
-    quantity integer DEFAULT NULL,
-    price integer DEFAULT NULL
+CREATE TABLE public.snake (
+    id smallint DEFAULT 1 UNIQUE,
+    active boolean DEFAULT false,
+    dead boolean DEFAULT false,
+    next_update bigint DEFAULT 0,
+    pieces smallint[] DEFAULT '{}'::smallint[],
+    apple smallint DEFAULT 0,
+    votes_left integer DEFAULT 0,
+    votes_right integer DEFAULT 0,
+    votes_up integer DEFAULT 0,
+    votes_down integer DEFAULT 0
 );
 
-ALTER TABLE public.portfoliohistory OWNER TO cat_bot;
+ALTER TABLE public.snake OWNER TO cat_bot;
 
-CREATE SEQUENCE public.portfoliohistory_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER TABLE public.portfoliohistory_id_seq OWNER TO cat_bot;
-
-ALTER SEQUENCE public.portfoliohistory_id_seq OWNED BY public.portfoliohistory.id;
-
-
-CREATE TABLE public.pricehistory (
-    id integer NOT NULL,
-    time bigint NOT NULL,
-    ticker character varying(10) NOT NULL,
-    price integer NOT NULL
-);
-
-ALTER TABLE public.pricehistory OWNER TO cat_bot;
-
-CREATE SEQUENCE public.pricehistory_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER TABLE public.pricehistory_id_seq OWNER TO cat_bot;
-
-ALTER SEQUENCE public.pricehistory_id_seq OWNED BY public.pricehistory.id;
 
 ALTER TABLE ONLY public.prism ALTER COLUMN id SET DEFAULT nextval('public.prism_id_seq'::regclass);
 
 ALTER TABLE ONLY public.profile ALTER COLUMN id SET DEFAULT nextval('public.profile_id_seq'::regclass);
 
 ALTER TABLE ONLY public.reminder ALTER COLUMN id SET DEFAULT nextval('public.reminder_id_seq'::regclass);
-
-ALTER TABLE ONLY public.pricehistory ALTER COLUMN id SET DEFAULT nextval('public.pricehistory_id_seq'::regclass);
-
-ALTER TABLE ONLY public.portfoliohistory ALTER COLUMN id SET DEFAULT nextval('public.portfoliohistory_id_seq'::regclass);
 
 
 ALTER TABLE ONLY public.channel
@@ -514,13 +511,6 @@ ALTER TABLE ONLY public.restore
     ADD CONSTRAINT restore_pkey PRIMARY KEY (id);
 
 
-ALTER TABLE ONLY public.pricehistory
-    ADD CONSTRAINT pricehistory_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.portfoliohistory
-    ADD CONSTRAINT portfoliohistory_pkey PRIMARY KEY (id);
-
-
 
 
 CREATE INDEX idx_guild_id ON public.profile USING btree (guild_id);
@@ -530,8 +520,10 @@ CREATE INDEX profile_slow_leaderboard ON public.profile (guild_id, timeslow DESC
 CREATE INDEX profile_cattlepass_leaderboard ON public.profile (guild_id, season, battlepass DESC, progress DESC, user_id ASC) WHERE battlepass > 0 OR progress > 0;
 CREATE INDEX profile_cookies_leaderboard ON public.profile (guild_id, cookies DESC, user_id ASC) WHERE cookies > 0;
 CREATE INDEX profile_pig_leaderboard ON public.profile (guild_id, best_pig_score DESC, user_id ASC) WHERE best_pig_score > 0;
-CREATE INDEX profile_roulette_leaderboard ON public.profile (guild_id, roulette_balance DESC, user_id ASC) WHERE roulette_balance <> 100;
+CREATE INDEX profile_casino_leaderboard ON public.profile (guild_id, casino_balance DESC, user_id ASC) WHERE casino_balance <> 1000;
 CREATE INDEX profile_fish_leaderboard ON public.profile (guild_id, fish_caught DESC, user_id ASC) WHERE fish_caught <> 0;
+
+CREATE INDEX profile_voted_snake ON public.profile (user_id) WHERE voted_snake = true;
 
 CREATE UNIQUE INDEX profile_user_id_guild_id ON public.profile USING btree (user_id, guild_id);
 
@@ -551,16 +543,7 @@ CREATE INDEX idx_yet_to_spawn ON public.channel (yet_to_spawn);
 
 CREATE MATERIALIZED VIEW public.profile_sums_mv AS SELECT
     1 as id,
-    COALESCE(SUM(slot_spins), 0) AS sum_spins,
-    COALESCE(SUM(slot_big_wins), 0) AS sum_big_wins,
-    COALESCE(SUM(slot_wins), 0) AS sum_wins,
-    COALESCE(SUM(gambles), 0) AS sum_gambles,
-    COALESCE(SUM(total_catches), 0) AS sum_catches,
-    COALESCE(SUM(stock_prsm), 0) AS sum_stock_prsm,
-    COALESCE(SUM(stock_ctnp), 0) AS sum_stock_ctnp,
-    COALESCE(SUM(stock_pass), 0) AS sum_stock_pass,
-    COALESCE(SUM(stock_achs), 0) AS sum_stock_achs,
-    COALESCE(SUM(stock_rain), 0) AS sum_stock_rain
+    COALESCE(SUM(total_catches), 0) AS sum_catches
 FROM public.profile;
 
 CREATE UNIQUE INDEX profile_sums_mv_id_idx ON public.profile_sums_mv (id);
