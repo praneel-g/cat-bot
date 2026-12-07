@@ -11239,7 +11239,9 @@ async def leaderboards(
 
         # add the messager and interactor
         self_string = ""
-        if (messager_placement and not on_page(messager_placement, message.user.id)) or (interactor_placement and not on_page(interactor_placement, interaction.user.id)):
+        if (messager_placement and not on_page(messager_placement, message.user.id)) or (
+            interactor_placement and not on_page(interactor_placement, interaction.user.id)
+        ):
 
             def rank_line(placement: int, value, perc, mention: str) -> str:
                 if type == "Cattlepass":
