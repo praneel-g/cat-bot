@@ -3754,7 +3754,7 @@ In 2024 Cat Bot got...
 - 🖥️ *45777* new servers!
 - 👋 *286607* new profiles!
 - {get_emoji("staring_cat")} okay so funny story due to the new 2.1 billion per cattype limit i added a few months ago 4 with 832 zeros cats were deleted... oopsie... there are currently *64105220101255* cats among the entire bot rn though
-- {get_emoji("cat_throphy")} *1518096* achievements get!
+- {get_emoji("ach")} *1518096* achievements get!
 See last year's Wrapped [here](<https://discord.com/channels/966586000417619998/1021844042654417017/1188573593408385074>).
 
 ❓ **New Year Update**
