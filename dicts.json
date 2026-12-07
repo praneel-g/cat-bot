@@ -43,6 +43,7 @@
     "Cannot send an empty message",
     "Missing Permissions",
     "Missing Access",
+    "Reaction blocked",
     "ClientConnectorError",
     "ClientConnectorDNSError",
     "NameResolutionError",
@@ -60,90 +61,92 @@
     "unable to perform operation on",
     "Event loop is closed",
     "503 Service Unavailable",
-    "Not enough data to satisfy"
+    "Not enough data to satisfy",
+    "already been acknowledged",
+    "DeadlockDetectedError"
   ],
   "pack_data": [
     {
       "name": "Christmas",
       "value": 30,
-      "upgrade": 70,
       "totalvalue": 225,
       "special": true
     },
     {
       "name": "Valentine",
       "value": 30,
-      "upgrade": 70,
       "totalvalue": 225,
       "special": true
     },
     {
       "name": "Chef",
       "value": 30,
-      "upgrade": 70,
       "totalvalue": 225,
       "special": true
     },
     {
       "name": "Birthday",
       "value": 30,
-      "upgrade": 70,
       "totalvalue": 225,
+      "special": true
+    },
+    {
+      "name": "Pumpkin",
+      "value": -1,
+      "totalvalue": 460,
+      "special": true
+    },
+    {
+      "name": "Lucky",
+      "value": -1,
+      "totalvalue": 1085,
       "special": true
     },
     {
       "name": "Wooden",
       "value": 65,
-      "upgrade": 30,
       "totalvalue": 75,
       "special": false
     },
     {
       "name": "Stone",
       "value": 90,
-      "upgrade": 30,
       "totalvalue": 100,
       "special": false
     },
     {
       "name": "Bronze",
       "value": 100,
-      "upgrade": 30,
       "totalvalue": 130,
       "special": false
     },
     {
       "name": "Silver",
       "value": 115,
-      "upgrade": 30,
       "totalvalue": 200,
       "special": false
     },
     {
       "name": "Gold",
       "value": 230,
-      "upgrade": 30,
       "totalvalue": 400,
       "special": false
     },
     {
       "name": "Platinum",
       "value": 630,
-      "upgrade": 30,
       "totalvalue": 800,
       "special": false
     },
     {
       "name": "Diamond",
       "value": 860,
-      "upgrade": 30,
       "totalvalue": 1200,
       "special": false
     },
     {
       "name": "Celestial",
       "value": 2000,
-      "upgrade": 0,
       "totalvalue": 2000,
       "special": false
     }
@@ -205,6 +208,21 @@
     " Nineteen",
     " Twenty"
   ],
+  "lb_types": {
+    "Cats": "🐈",
+    "Value": "🧮",
+    "Fast": "⏱️",
+    "Slow": "💤",
+    "Cattlepass": "⬆️",
+    "Cookies": "🍪",
+    "Coffees": "☕",
+    "Fish": "🐟",
+    "Pig": "🎲",
+    "Cat Dollars": "💰",
+    "Prisms": "prism",
+    "Aura": "rainbow",
+    "Rain Started": "☔"
+  },
   "vote_button_texts": [
     "You havent voted today!",
     "I know you havent voted ;)",
@@ -241,7 +259,6 @@
     "Cat Bot's birthday is on the 21st of April",
     "Unlike the normal one, Cat's /8ball isn't rigged",
     "/rate says /rate is 100% correct",
-    "/casino is *surely* not rigged",
     "You probably shouldn't use a Discord bot for /remind-ers",
     "Cat /Rain is an excellent way to support development!",
     "Cat Bot was made later than its support server",
@@ -402,7 +419,7 @@
     {
       "title": "Cat Bot Stocks",
       "emoji": "📈",
-      "active": true
+      "active": false
     },
     {
       "title": "PackOrRain Event",
@@ -445,7 +462,6 @@
     "catn": "catn",
     "cat!coupon jr0f-pzka": "coupon_user",
     "pineapple": "pineapple",
-    "cat!i_like_cat_website": "website_user",
     "cat!i_clicked_there": "click_here",
     "cat!lia_is_cute": "nerd",
     "i read help": "patient_reader",
@@ -463,10 +479,6 @@
     "indev": "🐸",
     "bleh": "blepcat",
     "blep": "blepcat"
-  },
-  "responses": {
-    "cellua good": "152.53.83.134",
-    "https://tenor.com/view/this-cat-i-have-hired-this-cat-to-stare-at-you-hired-cat-cat-stare-gif-26392360": "https://tenor.com/view/cat-staring-cat-gif-16983064494644320763"
   },
   "letter_mapping": {
     "A": "X",
@@ -623,26 +635,6 @@
     "pusi",
     "oratii"
   ],
-  "wiki_lines": [
-    "Main Page: https://catbot.wiki/",
-    "",
-    "[Cat Bot](https://catbot.wiki/cat-bot)",
-    "[Events](https://catbot.wiki/events)",
-    "[Cat Spawning](https://catbot.wiki/spawning)",
-    "[Commands](https://catbot.wiki/commands)",
-    "[Cat Types](https://catbot.wiki/cat-types)",
-    "[Bonus Minigames](https://catbot.wiki/en/cat-types#bonus-cats)",
-    "[Badges](https://catbot.wiki/badges)",
-    "[Cattlepass](https://catbot.wiki/cattlepass)",
-    "[Achievements](https://catbot.wiki/achievements)",
-    "[Rains](https://catbot.wiki/rains)",
-    "[Packs](https://catbot.wiki/packs)",
-    "[Trading](https://catbot.wiki/trading)",
-    "[Stocks](https://catbot.wiki/stocks)",
-    "[Catnip](https://catbot.wiki/catnip)",
-    "[Prisms](https://catbot.wiki/prisms)",
-    "[Fun](https://catbot.wiki/fun)"
-  ],
   "illegal": [
     "bk",
     "fq",
@@ -769,6 +761,7 @@
     "wx",
     "zg"
   ],
+  "bomb_party_prompts": ["TRO", "JET", "STR", "ADJ", "CRA", "ISE", "TIC", "INT", "MIN", "SCA", "INC", "VER", "RED", "TRA", "MEN", "KIL", "ZAP", "LUB", "STA", "REF", "LIT", "IST", "MIS", "ANG", "REV", "LAT", "DIS", "BLA", "SYR", "DIG", "CAT", "INE", "LIN", "RAF", "PER", "SAV", "ROA", "SCH", "LOV", "SOF", "CON", "HUN", "LAG", "COM", "ICA", "INS", "RIS", "GAG", "INO", "LOW", "RAT", "WOR", "BRE", "LOG", "ORI", "HAN", "ATT", "TIN", "DRA", "UNP", "PUR", "PAL", "MIL", "FOR", "GRA", "ATE", "PAT", "BER", "BET", "WEA", "IOD", "RES", "TRI", "BRO", "RAN", "PRO", "WHI", "FLA", "ELL", "ENT", "INK", "ABS", "CLA", "CAL", "OVE", "IMI", "ILL", "COK", "SHI", "SAT", "CRO", "DEP", "STI", "MAT", "SIN", "IDE", "SPL"],
   "sentences": [
     "The quick brown fox jumps over the lazy dog.",
     "Cat Bot is a Discord bot about catching cats.",
@@ -825,63 +818,38 @@
     "Hit me with the flap down, crashing with a loud sound",
     "So can we wander for a spell, and live in parallel?",
     "I mix my yellows and my blues to make a shade of green",
-    "ANYWAY @everyone WHERE MY CATCHERS AT"
-  ],
-  "cat_fortunes": [
-    "You will find a mysterious hairball in your shoe. It brings good luck... probably.",
-    "A cat will stare at you from across the room today. It is judging you. You will not pass.",
-    "Beware of the red dot. It leads nowhere, yet you will chase it anyway.",
-    "Your next nap will be legendary. 14 hours minimum. You've earned it.",
-    "A cardboard box will present itself. You must sit in it. This is the way.",
-    "You will knock something off a table today. Do not apologize. Maintain eye contact.",
-    "The vacuum cleaner approaches. Flee now, ask questions never.",
-    "Today's lucky number is 9. You have that many lives left... for now.",
-    "A can opener will sound in the distance. Follow it. Destiny awaits.",
-    "You will receive chin scratches from an unexpected source. Accept them graciously.",
-    "The laser pointer of fate shines upon you. Chase it with reckless abandon.",
-    "An ancient prophecy foretells: you will ignore an expensive cat toy and play with the bag it came in.",
-    "Mercury is in retrograde. This means nothing to you. You are a cat. Nap on.",
-    "You will sit on someone's keyboard today and type something profound. Or 'asdfjkl;'. Same thing.",
-    "A bird will appear at your window. You will make that weird chattering sound. It is inevitable.",
-    "Your food bowl is half empty. Scream about it at 3 AM. This is reasonable.",
-    "The bathroom door will close. You must yell. You MUST be on the other side.",
-    "A cucumber will appear behind you. Your reaction will be... disproportionate.",
-    "You will find the warmest spot in the house and defend it with your life.",
-    "Someone will call your name. Ignore them. They will call again. Ignore harder.",
-    "The stars align in the shape of a fish. This is the best possible omen.",
-    "You will bring a gift to your human today. They will not appreciate the dead bug. Ungrateful.",
-    "A door will be slightly ajar. You will not go through it. You will simply stare.",
-    "Your horoscope says: if it fits, you sits. The science is settled.",
-    "Tonight, you will perform the 3 AM zoomies. The furniture will not survive.",
-    "A mysterious force compels you to drink water from the faucet instead of your bowl.",
-    "You will claim a laptop as your bed. The human's 'important work' is irrelevant.",
-    "The prophecy is clear: you will catch between 0 and 10,000 cats today. Probably.",
-    "A great trade offer approaches. You will decline it. Then accept a worse one. This is the way of the cat.",
-    "The ancient cat council has spoken: your next pack opening will be... interesting."
-  ],
-  "cat_fortune_titles": [
-    "Madame Meowstradamus Speaks",
-    "The Crystal Yarn Ball Reveals",
-    "Purrfessor Whiskers' Prophecy",
-    "The Oracle of Meow",
-    "Fortune Paws Has Spoken",
-    "The Catstrologer's Vision",
-    "Whisker Wisdom™",
-    "The Feline Fates Decree"
-  ],
-  "cat_activities": [
-    "napping",
-    "knocking things off tables",
-    "ignoring humans",
-    "zoomies",
-    "bird watching",
-    "box sitting",
-    "keyboard walking",
-    "3 AM screaming"
+    "ANYWAY @everyone WHERE MY CATCHERS AT",
+    "Didn't you see the news today? They said it looked like rain!",
+    "From trying a bite of every plate in sight",
+    "I can't hear the messages, they just don't let me",
+    "Don't you find it all romantic, the way things used to be?",
+    "I forced the issue, what a waste of time!",
+    "Why are you always looking at the stars?",
+    "I wanna feel it like I'm crashing through the ground",
+    "Picked up all the patterns, let them fall away",
+    "I'm a perfect tempered instrument and life is gonna play me",
+    "I wish that I could fall a little bit harder",
+    "I'll find the point where the two paths meet",
+    "So when you're alone, just hop in my truck",
+    "Cause I stumble and I fail at everything I see",
+    "Meowing on the Discord, I'm not a cat, I'm just bored",
+    "Catch me when I'm falling, hear me when I'm calling",
+    "What am I to do, what am I to do when you're gone?",
+    "Tomorrow there'll be sights to see and many things to do",
+    "To my new nirvana, you got what you wanted",
+    "Can I be saved if I'm nothing but lights in a machine?",
+    "Counting all the days, it's been so damn long.",
+    "I tried so hard and got so far and now I can't decide",
+    "Should I stay three more years just to waste away?",
+    "Got myself another test, some please help me fill the rest",
+    "Rotate rotate, all these numbers in my head",
+    "This channel is only for submitting banners!",
+    "Did you know? New cells cause cancer!",
+    "You, me, gas station. What are we getting for dinner?"
   ],
   "debt_msgs": [
     "**\\*BANG\\***",
-    "Your door gets slammed open and multiple man in black suits enter your room.",
+    "Your door gets slammed open and multiple men in black suits enter your room.",
     "**???**: Hello, you have unpaid debts. You owe us money. We are here to liquidate all your assets.",
     "*(oh for fu)*",
     "**You**: pls dont",
@@ -969,9 +937,8 @@
     "6": "cube",
     "7": "pentagonal prism",
     "8": "octahedron",
-    "9": "hexagonal prism",
-    "10": "pentagonal trapezohedron",
-    "12": "dodecahedron",
+    "10": "decahedron",
+    "12": "rhombic dodecahedron",
     "14": "heptagonal trapezohedron",
     "16": "octagonal bipyramid",
     "18": "rounded rhombicuboctahedron",
@@ -1103,11 +1070,44 @@
       {"cost": 51200, "value": 6}
     ]
   },
-  "stock_data": [
-    {"name": "Prisms", "ticker": "PRSM", "emoji": "prism", "symbol": "KAG", "multiplier": 1},
-    {"name": "Catnip", "ticker": "CTNP", "emoji": "catnip", "symbol": "BTC", "multiplier": 0.001},
-    {"name": "Cattlepass", "ticker": "PASS", "emoji": "⬆️", "symbol": "SOL", "multiplier": 1},
-    {"name": "Achievements", "ticker": "ACHS", "emoji": "ach", "symbol": "XMR", "multiplier": 0.1},
-    {"name": "Rain", "ticker": "RAIN", "emoji": "☔", "symbol": "HYPE", "multiplier": 1}
+  "ach_categories": {
+    "Catching": "nicecat",
+    "Economy": "🛍️",
+    "Social": "👥",
+    "Gambling": "🎰",
+    "Minigames": "🍪",
+    "Commands": "🤖",
+    "Silly": "sillycat",
+    "Museum": "🖼️"
+  },
+  "muted_ach_categories": ["Museum"],
+  "aura_display_names": {
+    "r": "Rainbow",
+    "a": "Red",
+    "p": "Pink",
+    "c": "Cyan",
+    "y": "Yellow"
+  },
+  "simple_lbs": {
+    "Cookies": ["cookies", "cookies", "cookies > 0"],
+    "Coffees": ["coffees", "coffees", "coffees > 0"],
+    "Pig": ["score", "best_pig_score", "best_pig_score > 0"],
+    "Cat Dollars": ["cat dollars", "casino_balance", "casino_balance != 100"],
+    "Fish": ["fishes", "fish_caught", "fish_caught != 0"],
+    "Rain Started": ["min started", "rain_minutes_started", "rain_minutes_started != 0"]
+  },
+  "catnip_rarities": ["Common", "Uncommon", "Rare", "Epic", "Legendary"],
+  "pumpkin_trick": [
+    ["pack", "Wooden", 50],
+    ["pack", "Stone", 25],
+    ["cats", "Fine", 25]
+  ],
+  "pumpkin_treat": [
+    ["pack", "Gold", 36],
+    ["pack", "Platinum", 18],
+    ["pack", "Diamond", 12],
+    ["pack", "Celestial", 7],
+    ["pack_lucky", "", 13],
+    ["rain_minutes", "", 14]
   ]
 }

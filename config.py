@@ -8,13 +8,17 @@ TOKEN = os.environ["TOKEN"]
 DB_HOST = os.environ.get("psql_host", "127.0.0.1")
 DB_PASS = os.environ.get("psql_password", "")
 
+# git repo web link, no leading / (used for getting some images)
+# you can leave as is if you dont plan to change the images
+GIT_REPO_LINK = "https://raw.githubusercontent.com/milenakos/cat-bot/main"
+
 #
 # all the following are optional (setting to None will disable the feature)
 #
 
 # theme for cat catching emojis, set to None for the default set
 # can be "birthday", "halloween", or "old"; see emojis.py to download a theme
-EMOJI = None
+EMOJI: None | str = None
 
 # dsn of a sentry-compatible service for error logging
 SENTRY_DSN = os.environ.get("sentry_dsn")
@@ -28,16 +32,13 @@ TOP_GG_MODERN_TOKEN = os.environ.get("top_gg_modern_token")
 # wordnik api key for /define command
 WORDNIK_API_KEY = os.environ.get("wordnik_api_key")
 
-# CoinGecko Demo API key for stock prices, works without it but is rate limited
-COINGECKO_KEY = os.environ.get("coingecko_key", "")
-
 # only post stats if server count is above this, to prevent wrong stats
 MIN_SERVER_SEND = 250_000
 
-# channel id for db backups, private extremely recommended
+# channel id for server count pulses, formerly db backups
 BACKUP_ID = 1060545763194707998
 
-# channel to store supporter images, can also be used for moderation purposes
+# channel to store supporter/custom cat images, can also be used for moderation purposes
 DONOR_CHANNEL_ID = 1249343008890028144
 
 # cat bot will also log all rain uses/movements here
@@ -47,9 +48,6 @@ RAIN_CHANNEL_ID = 1278705994536321157
 # channel for reports of inappropriate supporter perks
 REPORT_CHANNEL_ID = 967080927937323138
 
-# channel for invite logs
-INVITE_LOGS_CHANNEL = 1509292465088368640
-
 
 # config.py is used as a place to store persistent data, do not modify these
 filtered_errors = []
@@ -58,7 +56,7 @@ belated_catchers = {}
 cat_cought_rain = {}
 rain_starter = {}
 belated_catchers = {}
-CLUSTERING = False
-CLUSTERING_ZERO = False
-HARD_RESTART_TIME = 0
-SOFT_RESTART_TIME = 0
+CLUSTERING: bool = False
+CLUSTERING_ZERO: bool = False
+HARD_RESTART_TIME: float = 0
+SOFT_RESTART_TIME: float = 0
