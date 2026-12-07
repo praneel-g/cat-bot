@@ -34,11 +34,11 @@ WIPE_EXISTING_EMOJIS = False
 # if an emoji with the same name is already uploaded, delete it first so the new one can take its place
 REPLACE_EXISTING_EMOJIS = False
 
-# the non-themed icons - achievements, packs, prisms, /fish icons, etc. - always needed regardless of theme
+# the non-themed icons - achievements, packs, prisms, aura colors, etc. - always needed regardless of theme
 UPLOAD_BASE_EMOJIS = True
 
-# standalone color/other emojis (rainbow, red, pink, cyan, yellow, etc.) used for aura display and dropdowns
-UPLOAD_OTHER_EMOJIS = True
+# the fish /fish and /stats show (cattypes/fish/), needed regardless of spawn theme
+UPLOAD_FISH_EMOJIS = True
 
 # which cat-catching spawn emoji themes to upload; "default" is the theme config.EMOJI = None uses
 SPAWN_EMOJI_THEMES = {
@@ -109,11 +109,11 @@ async def main() -> None:
                     raise RuntimeError("no base emojis found - does the cloned branch have a 'base/' folder?")
                 print(f"uploaded {uploaded} base (non-spawning) emojis ({found - uploaded} already existed)")
 
-            if UPLOAD_OTHER_EMOJIS:
-                found, uploaded = await upload_emoji_folder(client, os.path.join(clone_dir, "other"), existing_by_name)
+            if UPLOAD_FISH_EMOJIS:
+                found, uploaded = await upload_emoji_folder(client, os.path.join(clone_dir, "cattypes", "fish"), existing_by_name)
                 if found == 0:
-                    raise RuntimeError("no other emojis found - does the cloned branch have an 'other/' folder?")
-                print(f"uploaded {uploaded} other emojis ({found - uploaded} already existed)")
+                    raise RuntimeError("no fish emojis found - does the cloned branch have a 'cattypes/fish/' folder?")
+                print(f"uploaded {uploaded} fish emojis ({found - uploaded} already existed)")
 
             for theme, enabled in SPAWN_EMOJI_THEMES.items():
                 if not enabled:
