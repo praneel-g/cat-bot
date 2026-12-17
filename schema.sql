@@ -275,6 +275,8 @@ CREATE TABLE public.profile (
     highlighted_stat_two character varying(30) DEFAULT 'bp_current'::character varying,
     highlighted_stat_three character varying(30) DEFAULT 'profile_value'::character varying,
     highlighted_ach character varying(30) DEFAULT ''::character varying,
+    looking_for character varying(40) DEFAULT ''::character varying,
+    locked_packs character varying[] DEFAULT '{}'::character varying[],
     puzzle_pieces integer DEFAULT 0,
     cookies bigint DEFAULT 0,
     cookieclicker boolean DEFAULT false,
@@ -363,7 +365,8 @@ CREATE TABLE public.profile (
     ghost_fast boolean DEFAULT false,
     ghost_fine boolean DEFAULT false,
     ghost_rare boolean DEFAULT false,
-    aura_tutorial_seen boolean DEFAULT false
+    aura_tutorial_seen boolean DEFAULT false,
+    read_wrapped boolean DEFAULT false
 );
 
 ALTER TABLE public.profile OWNER TO cat_bot;
@@ -439,7 +442,8 @@ CREATE TABLE public."user" (
     tutorial_state smallint DEFAULT 0,
     snake_dms boolean DEFAULT true,
     last_inventory_view bigint DEFAULT 0,
-    premium_welcome_seen boolean DEFAULT false
+    premium_welcome_seen boolean DEFAULT false,
+    top_percent_badge boolean DEFAULT false
 );
 
 ALTER TABLE public."user" OWNER TO cat_bot;
